@@ -361,7 +361,7 @@ def probe_panel(report, base, password, test_accounts=False, timeout=60):
         # This is an explicit opt-in because it sends a small request through
         # every enabled text account.
         request = urllib.request.Request(
-            base.rstrip("/") + "/accounts/test-all",
+            base.rstrip("/") + "/accounts/test",
             data=b"{}", method="POST")
         request.add_header("X-Panel-Token", token)
         request.add_header("Content-Type", "application/json")
@@ -372,7 +372,7 @@ def probe_panel(report, base, password, test_accounts=False, timeout=60):
                 status = response.status
         except urllib.error.HTTPError as exc:
             status, body = exc.code, {}
-        report.add("panel", "accounts/test-all", status, time.time() - started,
+        report.add("panel", "accounts/test", status, time.time() - started,
                    "tested=%s" % ((body or {}).get("summary", {})
                                   .get("tested")))
 

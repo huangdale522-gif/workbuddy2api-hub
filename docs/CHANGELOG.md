@@ -1,3 +1,110 @@
+## v2.3.7
+
+- **社区续维护同步**：同步上游 `niyouqianma/workbuddy2api-hub` 的 `v2.3.7` / `e459179`；本分支继续保留 `huangdale522-gif/workbuddy2api-hub` 的更新源、GHCR 镜像地址、发布门禁、接口探测脚本与 `subbridge-data` 持久化配置。
+- **实时 `/v3/config` 成为模型倍率唯一真相**：
+  - [`wb_proxy.py`](../wb_proxy.py) 的 `merge_catalog()` 新增 `source` 参数并在 `fetch_models()` 与 `refresh_catalog()` 中透传；当目录来自实时上游 API（`source == "remote"`）时，直接采信上游返回的实时 `credits`（例如国际版限免期间 `deepseek-v4.1-flash` 自动显示 `x0.00`，活动结束后上游改回 `x0.11` 也会自动同步，无需修改静态表再次发版）。
+  - 保留本地桌面旧缓存 / 兜底路径（`source != "remote"`）的 `#774` 防降级保护，离线或旧缓存仍维持静态表中的已付费价格兜底。
+  - 更新 [`tests/_test_remote_catalog.py`](../tests/_test_remote_catalog.py) 覆盖实时限免同步、活动恢复及本地缓存 `#774` 防降级场景。
+- **全量测试**：**338 个套件：255 个 Python + 83 个 JS，338 passed, 0 failed, 0 skipped**。
+
+## v2.3.6
+
+- **修复打开前端日志流导致 CPU 飙升与风扇狂转（Mac / Docker）**：
+  - 彻底根除新版外壳 `agent_c` 的 `ensureLogs()` `moveNode()` 未判重引起的 80ms 无限 DOM 拆挂重排循环，以及 `dispatchResizeSoon()` 未去重并与自身 `resize` 监听器形成无限 40ms 递归事件风暴的问题。
+  - 为 `agent_a`、`agent_c`、`observePageNav`、`custom-select` 增加重入守卫并跳过日志终端高频节点；为 `#logTerminalBody` 启用 CSS `contain:layout style paint` 并去掉 2000 行 `.log-line` 的 `transition` 注册；修复 `fetchNewLogs()` 空过滤命中时每 2 秒整表重写的问题。
+  - 优化可选的 [`wb_logstore.py`](../wb_logstore.py)：`LogStore.stats()` 增加变更代数失效缓存，`query(since_id=...)` 在无新日志且队列为空时直接内存短路，消除开启日志落库后 Docker 卷上每 2 秒的全表扫描。
+  - 新增 [`tests/_test_logs_cpu_idle.js`](../tests/_test_logs_cpu_idle.js) 与 [`tests/_test_logstore_idle_cache.py`](../tests/_test_logstore_idle_cache.py)。
+- **国际版 `deepseek-v4.1-flash` 实时目录自适应与双模型同时宣告**：
+  - `intl_model_alias()` 升级为按国际版实时 `/v3/config` 目录自适应（默认 `auto`）：实时目录存在免费原版 `deepseek-v4.1-flash`（`x0.00`）时直发原版不扣积分；若活动结束后原版下架、仅剩 `-sg`，自动恢复映射至 `deepseek-v4.1-flash-sg`；保留 `WB_INTL_MODEL_ALIAS=0/1` 手工覆盖与启动预热自动拉取国际版目录。
+  - `curate_remote_catalog()` 保留 `-sg` 变体（仅隐藏 `-x` 实验后缀），使 `/v1/models` 与控制台模型表同时列出免费 `deepseek-v4.1-flash` 与付费 `deepseek-v4.1-flash-sg`，支持客户端随时手动切换、直传 `-sg` 以及配合设置页 `6004` 降级链（`deepseek-v4.1-flash = deepseek-v4.1-flash-sg`）兜底。
+- **全量测试**：**338 个套件：255 个 Python + 83 个 JS，338 passed, 0 failed, 0 skipped**。
+
+## v2.3.5
+
+- **「临期积分优先」深度加固（PR #57）**：
+  - **实时到期口径与快照指纹缓存**：改用 `expire_time`（UTC+8）按选号当下时刻实时计算剩余秒数，消除快照 `days_left` 0.1 天取整与最长 12h 滞后导致的权重并列问题；老数据缺 `expire_time` 时按 `updated_at + days_left` 推导绝对到期时间；解析结果按 `(updated_at, 包数, remain, used)` 指纹缓存（只对 `status==0` 或缺失状态字段的有效包参与判定，已用尽/作废包不再参与）。
+  - **权重曲线、缓冲带与 60s 份额上限**：权重改为 `sqrt(窗口秒数 / 剩余秒数) × (1 + log10(1 + 剩余量))`（上限 100），明显拉开临期阶梯同时保留同日余量区分度；窗口外新增 uid 派生 10%~20%（均值 15%）线性淡入缓冲带（权重由 2 线性降至 1）平滑边界；新增分版本 `expiring_share_cap`（默认 70%，0=不限）限制单账号 60 秒内在临期层的最高占比，防集中打满单号 `429`。
+  - **面板徽章与 `/health` 可观测性**：账号表临期徽章改由后端实时 `expiringSeconds` / `expiringWindowDays` 驱动并在悬停提示展示剩余小时数；`/health` 新增 `expiring_priority`（鉴权后附各账号剩余小时与权重）与 `rate_limited_10m`（近 10 分钟 `429` 计数）；新增 [`tests/_test_expiring_live.py`](../tests/_test_expiring_live.py)（20 项用例）。
+- **全量测试**：**336 个套件：254 个 Python + 82 个 JS，336 passed, 0 failed, 0 skipped**。
+
+## v2.3.4
+
+- **用量与请求列表加载提速**：
+  - [`wb_pricing.py`](../wb_pricing.py) 的 `runtime_overrides()`、`markup_for()` 改走已有 1s TTL `_file_key(path)` 缓存并纳入 `_data_paths()`，`save_runtime_override()` 写入后即时失效，消除用量全量折叠期间每行一次 `nt.stat` 与路径拼接开销（真实 5 万条数据冷扫描从 ~10.9s 降至 ~2.5s）。
+  - [`wb_proxy.py`](../wb_proxy.py) 的 `Handler._send_json_bytes()` 对 ≥ 2 KB 且客户端支持 `Accept-Encoding: gzip` 的面板 JSON 响应自动做 deterministic gzip 压缩（附 `Vary: Accept-Encoding` 与 `-gzip` ETag 304 协商），`_json_cached()` / `_json_cached_panel()` 复用 `(etag, redacted)` 字节缓存。
+  - 强化 `/usage/recent` `_recent_cached_entry()` 指纹缓存（移除日志未变时的 15s 硬过期、扩大至 32 槽并复用给非 `watch=1` 与 `watch=1` 请求）。
+  - [`dashboard.html`](../dashboard.html) 的 `startDashboard()` 并行发起 `loadSettings()` 与 `initRealm()`，`loadAnalytics()` 并行发起趋势/剩余用量/积分获取请求；服务启动后通过守护线程 `_start_usage_warmup()`（可通过 `WB_USAGE_WARMUP=0` 关闭）后台静默预热统计与常用请求列表缓存。
+- **控制台可观测性与运维增强**：
+  - 首页 `Handler._dashboard()` 在命中 `_dashboard_gzip_cached(etag)` 时直接返回缓存压缩字节，跳过多余磁盘读取。
+  - 设置页展示 `11-128` 抢救记忆统计并提供「清空抢救记忆」按钮（`POST /settings/rescue/reset`）；请求列表、搜索筛选与失败详情弹窗新增 `降级自 <原模型>`（`fallback_from`）徽章；「模型 6004 逐级降级链」增加可视化下拉快捷填表；账号列表筛选新增 `不可续期 / 凭证失效`（`non_renewable`）。
+- **NAS Docker 部署指南**：新增 [`docs/NAS-DOCKER.md`](NAS-DOCKER.md) 并在 `README.md` 与 `release/portable.txt` 收录。
+- **全量测试**：**335 个套件：253 个 Python + 82 个 JS，335 passed, 0 failed, 0 skipped**。
+
+## v2.3.3
+
+- **`11-128` 分级内容抢救 + 成功步骤记忆缓存**：新增 [`wb_rescue.py`](../wb_rescue.py)，针对 `passthrough` / `append` 模式触发上游 `400/403`（`code 11-128` / `unapproved channel`）的请求执行请求级 3 阶渐进抢救（`split_system` → `strip_system` → `neutral_minimal`），使用独立预算而不消耗换号配额或触发账号熔断/冷却；仅在确认上游成功后按 `(realm, model, prompt_mode, system, tools)` 指纹缓存命中的阶段（30 分钟 TTL / 1024 条 LRU），缓存为空时不额外计算哈希，命中缓存仍被拦时立即失效回试原文；`custom` 模式保持退出且跨模型降级时不污染原模型缓存。
+- **模型 `6004` 逐级降级链 & 限流映射**：新增 [`wb_model_fallback.py`](../wb_model_fallback.py) 与设置页「模型 6004 逐级降级链」配置项（默认关闭），在模型撞 `6004` 额度上限或整池模型冷却时按手工映射优先、可选免费优先自动回退的方式逐级跳转（单次请求最多 3 跳），自动过滤 `auto` / `deep-model` 等非真实模型别名、避免成环、兼容 `-sg` 出口别名与 API Key 模型白名单，并准确将实际服务模型归因计费。
+- **「不可续期」与 `invalid_grant` 凭证诊断加固**：强化 `Account._refresh_locked()` 对 `invalid_grant` / `refresh token revoked` 吊销错误的识别与持久化（提示多端并发刷新原因），账号接口输出 `nonRenewable`、`refreshRevoked`、`accessTokenLeftSeconds`、`authFailed401` 与 `domain`，并在账号列表展示「不可续期」徽章与签发主机悬停提示；后台保活在 `confirmed_401` 状态下不再误判 AT 有效，同时跳过已确认不可续期的账号并在 `README.md` 补充排查说明。
+- **入站 IP 黑名单**：支持在设置页配置 IPv4 / IPv6 / CIDR 黑名单并校验规范化、保存即热生效；在网关请求入口基于可信反代解析（仅回环或 `WB_TRUSTED_PROXIES` 采信 `X-Real-IP` / `X-Forwarded-For`）直接拒绝命中来源并返回 `403 ip_blocked`，不选号、不写用量日志，同时对 `/health`、`/healthz` 与控制台管理路由保持豁免防误锁。
+- **全量测试**：**332 个套件：251 个 Python + 81 个 JS，332 passed, 0 failed, 0 skipped**。
+
+## v2.3.2
+
+- **CodeArts 细粒度可用性与登录/缓存优化（PR #50 / #51 / #52 / #53）**：按「账号 × 模型」追踪可用性，单模型异常不再连坐整号；冷却时长与错误阈值改为可配置，连接层错误不再冷却账号、流内首包异常归入 `CodeArtsUnavailable`；修复浏览器 OAuth 登录链路问题；仅在目录相关开关变化时才清理模型缓存。
+- **日志查询性能优化（PR #49）**：新增反向读取文件的高效迭代器，优化大日志查询性能。
+- **账号表 11 列重构与全站控制台 UI 打磨**：账号表精简为 11 列（`勾选 / 档位 / 账号 / 标签 / 状态 / 活动 / 出口 / 权重 / 积分 / 用量 / 操作`），收窄`账号`列并统一全列居中对齐；桌面行内移除重复版本、`oauth` 与`设备码`（完整账号 ID、来源与设备码收进昵称悬停提示），`标签`列改为常驻显示的 2×2 等高胶囊网格；修复左侧固定列缝隙与停用徽章文案；同步统一模型页版本切换器，并优化总览、用量、自动化任务、媒体、智能体、设置、日志与接入页多处细节。
+- **移动端（手机视口）适配修复**：修复窄屏搜索框因 `flex-basis: 220px` 被纵向撑高、左上角菜单图标被按钮内边距压扁、手机端双层嵌套滚动条、账号卡片标签/下拉高度不齐，以及`当前禁用`卡片缺少字段标签的问题。
+- **全量测试**：**327 个套件：247 个 Python + 80 个 JS，327 passed, 0 failed, 0 skipped**。
+
+## v2.3.1
+
+- **总览出口卡片布局修复**：恢复 `v2.2.3` 的宽屏横排布局。`v2.3.0` 的 Tailwind 样式收口删掉了 `.realm-cards-grid` 的 `display:grid`，只留下间距，导致国际版、国内版和「网关默认出口」三张卡片纵向堆叠；现在宽屏重新三列横排，中屏两列、窄屏单列，并保留默认出口卡片与一键切换按钮。
+- 新增 `tests/_test_overview_realm_cards_layout.js`，锁定容器网格、响应式列数与切换按钮，避免后续样式整理再次误删布局。
+- 全量测试：**326 个套件：246 个 Python + 80 个 JS，326 passed, 0 failed, 0 skipped**。
+
+## v2.3.0
+
+- **积分换算独立趋势页**：用量页新增「积分换算」页签，按模型和日期查看每 100M Token 的实际积分消耗趋势，支持今日、近 3 日、本周、本月、近 30 天、全部与自定义区间；仅统计成功且有实际扣分的文本对话，并复用增量日志扫描，避免每次全量重扫。
+- **接入页页内导航**：接入页四块内容（模型调用 Key、外部账号接口 Key、调用记录、接口文档）改由左侧本页导航定位，四块常驻显示；顶部页签隐藏，原有 tab DOM 与键盘/兼容接口保留。图片去水印、文本嵌入、MCP 服务仍只属于媒体页。
+- **渐进式 Tailwind 样式层**：引入仅构建期使用的 Tailwind CSS 4.3.5，不加载 Preflight，不污染现有全局类；生成样式限定在控制台页面，并以语义 `tw-*` 配方统一页面标题、区块头、表单、按钮、表格、提示文字和设置页布局。运行时仍为单文件纯 Python，不依赖 Node，生成 CSS 同时内联进 `dashboard.html`。
+- **全站样式收口**：总览、网关、账号、自动化任务、媒体、接入、智能体、日志与设置页统一使用同一组设计尺度；设置页内联 `style` 从约 441 处降至 42 处，剩余仅保留动态显隐、固定列宽、弹窗尺寸等真实特殊布局。
+- **移动端验收修正**：Playwright 手机检查器改为通过新版「更多」导航进入设置和日志，不再点击桌面端隐藏按钮；设置槽位保持卡片化、普通键值表保持表格，设置 / 日志 / 网关 / 用量无横向溢出。
+- **MCP 媒体权限顺序修复**：显式指定未授权模型时先校验 API Key 白名单，再访问媒体目录与账号池，避免返回误导性的 `502 该区没有可用账号`，正确保留权限错误。
+- 全量测试：**325 个套件：246 个 Python + 79 个 JS，325 passed, 0 failed, 0 skipped**。
+
+## v2.2.9
+
+- **媒体页结构修复**：修复 `pageMedia` 提前闭合导致「图片去水印」「文本嵌入」「MCP 服务」三块落入「用量」页的问题；三块重新只属于媒体页，并新增容器闭合回归测试。
+- 全量测试：**324 个套件：245 个 Python + 79 个 JS，324 passed, 0 failed, 0 skipped**。
+
+## v2.2.8
+
+- **MCP 服务端点（PR #45）**：新增 `POST /mcp`，提供 MCP 2025-06-18 无状态 JSON-RPC 子集和 6 个工具：模型列表、生图、改图、生视频、查询视频任务、图片去水印。工具调用复用现有 REST handler，选号、换号、计费和台账保持同一条链路；媒体调用同时遵守 Key 积分额度、并发槽和账号白名单。
+- **图片去水印（PR #45）**：新增默认关闭的 `POST /v1/images/strip-watermark`，仅接收 PNG，在本地识别并裁掉底部纯白留白，不消耗上游积分；远端图片只允许上游产物域且不跟随重定向。媒体页新增开关、阈值配置、裁切前后对比与下载。
+- **文本嵌入（PR #45）**：新增默认关闭的 `POST /v1/embeddings`，使用上游 `bge-m3` 并补齐 OpenAI 兼容响应字段。只使用文本号池，遵守每日额度、积分保留线、账号限制、pinned 账号、Key 账号白名单和在飞槽；成功与失败分别记录 `kind="embedding"`。
+- **权限与错误边界**：REST 媒体接口和 `/v1/media/models` 遵守 Key 模型白名单；媒体目录、排队视频任务和参考素材上传遵守 Key 账号白名单，Key 已删除时 fail-closed。Key 出口与模型前缀冲突返回 409，`403 / 11140` 停止换号。
+- **接入导航与面板交互**：`接入` 提升为一级导航，模型调用 Key 下沉到接入页；顶栏新增独立默认出口选择器并保留总览一键切换（PR #40）；传统布局设置分类栏置顶并联动说明（PR #41）；修复设置下拉跳顶、移动端模型页排版和改图 multipart 挂起。
+- **发布运行时**：便携运行时清单移除不存在的 `binascii.py` / `_struct.pyd` 条目；已用固定 Python 3.12.15 运行时验证 `binascii`、`struct`、`sqlite3`、`ssl`、`hashlib` 导入正常。
+- 全量测试：**324 个套件：245 个 Python + 79 个 JS，324 passed, 0 failed, 0 skipped**。
+
+## v2.2.7
+
+- **全量备份与恢复**：在「设置 → 系统与维护」下载 ZIP，包含账号、网关设置、API Key、完整用量流水及历史归档、订阅桥数据。导入会校验 ZIP，确认后在下次重启时恢复。恢复前的数据会保留，中断或写入失败可回退。
+- **按模型估算积分消耗**：用量明细显示每百万 Token 的积分消耗、每积分对应的 Token 和扣分样本数。按所选区间内同时记录实际扣分与 Token 的成功对话计算，继续使用增量用量聚合。
+- **账号表列宽**：桌面账号列收窄为 184px，余量分给出口和积分列。
+- **网页签到测试**：固定重试测试使用的模型候选，避免模型目录缓存的变化造成 CI 误报。
+
+- **Claude 桌面版直连（PR #37）**：新增默认关闭的 `claude-*` 模型名前缀映射（`claude-opus*` → `deepseek-v4-pro`，`claude-sonnet*` / `claude-haiku*` → `deepseek-v4.1-flash`），覆盖 `/v1/messages`、`/v1/messages/count_tokens`、`/v1/responses`、`/v1/chat/completions` 四条入口；回显真实模型 ID，未知模型仍返回 400，API Key 白名单同时认客户端名与解析后的名。映射表可用 `CLAUDE_ALIAS_OPUS/SONNET/HAIKU`、`WB_CLAUDE_ALIASES` 或设置里的 `claude_aliases` 覆盖，`off` 关闭。
+- **推理强度归一化（默认关闭）**：客户端发来的 `xhigh` / `ultra` 归一化为上游的 `max`（Responses 的 `reasoning.effort` 与 Chat 的 `reasoning_effort` / `reasoningEffort` 都覆盖；模型自己声明该档位时保持原样，避免 `deepseek-v4-pro` 的 `xhigh` 被降级），Anthropic `thinking.budget_tokens` 的档位换算写在文档里；日志新增 `effort_from` / `effort_to`。表可用 `WB_EFFORT_ALIASES` 或设置里的 `effort_aliases` 覆盖，`off` 关闭。
+- 新增 `tests/_test_claude_model_alias.py`、`tests/_test_effort_alias.py` 与一键验收脚本 `scripts/acceptance_claude_effort.py`（假上游 + 真实网关链路，18 项断言）。文档见 [CLAUDE-DIRECT-AND-EFFORT.md](CLAUDE-DIRECT-AND-EFFORT.md)。
+- **API Key 累计积分额度（PR #39）**：在 Key 编辑区设置总额度或按剩余额度填，默认不限。统计增量读取归档和当前用量日志，已入账积分达到上限后，新对话、音频及图像 / 视频请求返回 403。已在途的请求可能超额，统计异常时放行。可用 `WB_KEY_CREDIT_TOTALS=0` 关闭统计。
+- 全量测试：**319 个套件：241 个 Python + 78 个 JS**。
+
+## v2.2.5
+
+- **总览**恢复 v2.2.3 的卡片布局与最近请求筛选。点击「切换默认出口」即可切换并保存网关默认出口。
+- **账号页**恢复 v2.2.3 的筛选区、工具栏、列宽和桌面端两行操作按钮。手机端沿用卡片布局与批量操作折叠入口，「当前禁用」区恢复完整状态展示。
+
 ## v2.2.4
 
 - **社区续维护同步**：同步上游 `niyouqianma/workbuddy2api-hub` 的 `v2.2.4` / `54e4ed7`；本分支继续保留 `huangdale522-gif/workbuddy2api-hub` 的更新源、GHCR 镜像地址、发布门禁与 `subbridge-data` 持久化配置。

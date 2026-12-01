@@ -17,11 +17,13 @@
 依赖：Python 3.9+ 标准库；密码学原语在 `wb_codearts_crypto.py`。
 """
 
+import http.client
 import io
 import json
 import os
 import secrets
 import socket
+import ssl
 import threading
 import time
 import urllib.error
@@ -129,6 +131,19 @@ DEFAULTS = {
     "busy_wait_seconds": BUSY_WAIT_SECONDS,
     "benefit_auto_claim": True,
     "credits_auto_claim": False,
+    # 「账号 × 模型」不可用结论的有效期：套餐/福利轮换后结论自然过期，
+    # 不需要人工清（移植自 codearts2api 的 availability.go，原值 30 分钟）。
+    "model_unusable_ttl_seconds": 1800.0,
+    # ---- 冷却参数（默认值与下面的模块常量一致：不改变老安装的行为）----
+    # 这些时长原先写死在模块常量里，面板和 settings.json 都改不了。部署环境
+    # 差别很大（家里宽带抖动 vs 机房专线），把上限交给运维比统一 60s 更合适。
+    # 0 表示「不冷却」。
+    "soft_cooldown_seconds": SOFT_COOLDOWN,
+    "err_cooldown_seconds": ERR_COOLDOWN,
+    "err_threshold": ERR_THRESHOLD,
+    "credit_cooldown_seconds": CREDIT_COOLDOWN,
+    "auth_cooldown_seconds": AUTH_COOLDOWN,
+    "auth_cooldown_max_seconds": AUTH_COOLDOWN_MAX,
 }
 
 #: Verified with the upstream validation error: reasoning_effort must be one of
@@ -263,6 +278,27 @@ def load_config(accounts_dir):
             0.0, 120.0),
         "benefit_auto_claim": raw.get("benefit_auto_claim", True) is not False,
         "credits_auto_claim": raw.get("credits_auto_claim", False) is True,
+        "model_unusable_ttl_seconds": _positive_float(
+            raw.get("model_unusable_ttl_seconds"),
+            DEFAULTS["model_unusable_ttl_seconds"], 0.0, 604800.0),
+        # 冷却参数。下界 0 = 明确允许「不冷却」；上界防止手滑写成一天。
+        "soft_cooldown_seconds": _positive_float(
+            raw.get("soft_cooldown_seconds"),
+            DEFAULTS["soft_cooldown_seconds"], 0.0, 3600.0),
+        "err_cooldown_seconds": _positive_float(
+            raw.get("err_cooldown_seconds"),
+            DEFAULTS["err_cooldown_seconds"], 0.0, 86400.0),
+        "err_threshold": _positive_int(
+            raw.get("err_threshold"), DEFAULTS["err_threshold"], 1, 100),
+        "credit_cooldown_seconds": _positive_float(
+            raw.get("credit_cooldown_seconds"),
+            DEFAULTS["credit_cooldown_seconds"], 0.0, 86400.0),
+        "auth_cooldown_seconds": _positive_float(
+            raw.get("auth_cooldown_seconds"),
+            DEFAULTS["auth_cooldown_seconds"], 0.0, 3600.0),
+        "auth_cooldown_max_seconds": _positive_float(
+            raw.get("auth_cooldown_max_seconds"),
+            DEFAULTS["auth_cooldown_max_seconds"], 0.0, 86400.0),
         "accounts_dir": accounts_dir,
     }
 
@@ -305,6 +341,28 @@ def save_config(accounts_dir, patch):
             0.0, 120.0)
         merged["benefit_auto_claim"] = merged.get("benefit_auto_claim", True) is not False
         merged["credits_auto_claim"] = merged.get("credits_auto_claim", False) is True
+        merged["model_unusable_ttl_seconds"] = _positive_float(
+            merged.get("model_unusable_ttl_seconds"),
+            DEFAULTS["model_unusable_ttl_seconds"], 0.0, 604800.0)
+        # 冷却参数与 load_config 用同一套清洗规则，避免「load 时夹紧、save 时
+        # 原样写回」导致面板显示值与磁盘值不一致。
+        merged["soft_cooldown_seconds"] = _positive_float(
+            merged.get("soft_cooldown_seconds"),
+            DEFAULTS["soft_cooldown_seconds"], 0.0, 3600.0)
+        merged["err_cooldown_seconds"] = _positive_float(
+            merged.get("err_cooldown_seconds"),
+            DEFAULTS["err_cooldown_seconds"], 0.0, 86400.0)
+        merged["err_threshold"] = _positive_int(
+            merged.get("err_threshold"), DEFAULTS["err_threshold"], 1, 100)
+        merged["credit_cooldown_seconds"] = _positive_float(
+            merged.get("credit_cooldown_seconds"),
+            DEFAULTS["credit_cooldown_seconds"], 0.0, 86400.0)
+        merged["auth_cooldown_seconds"] = _positive_float(
+            merged.get("auth_cooldown_seconds"),
+            DEFAULTS["auth_cooldown_seconds"], 0.0, 3600.0)
+        merged["auth_cooldown_max_seconds"] = _positive_float(
+            merged.get("auth_cooldown_max_seconds"),
+            DEFAULTS["auth_cooldown_max_seconds"], 0.0, 86400.0)
         # 重新读 settings：`load_config` 只返回收敛后的 codearts 段，写回去要
         # 保留其它段（api_keys / realm / 媒体配置…），所以必须拿整份再合并。
         data = wb_settings.load(accounts_dir)
@@ -455,6 +513,14 @@ class CodeArtsAccount(object):
         self.last_used = 0.0
         self.models = []
         self.model_benefit = {}
+        # 「账号 × 模型」可用性结论（移植自 codearts2api 的 availability.go）。
+        # 上游 /v1/models 的发现结果是各账号并集，会把别的账号才有的模型也列进
+        # 当前账号；以前这类「无权调用该模型」被当成账号级错误，每个号记 3 次
+        # 就冷却 10 分钟，一条错模型名能把整池打死。现在按 (账号, 模型) 单独
+        # 记结论、不连坐账号：
+        #   model_unusable[model_lower] = (reason, at)
+        # 结论在 model_unusable_ttl_seconds 内有效；该模型真实请求成功会反向清除。
+        self.model_unusable = {}
         self.models_fetched_at = 0.0
         self.checkin = None
         self.note = ""
@@ -614,6 +680,40 @@ class CodeArtsAccount(object):
             return True  # 目录还没发现，先给它一次机会
         return any(str(m.get("id") or "").lower() == mid for m in self.models)
 
+    def model_usable(self, model, now=None):
+        """这个号此刻能不能调这个模型。
+
+        比 has_model() 多一层「实战结论」：目录里有、但上游明确答过无权调用 /
+        未注册 / 福利未领取的 (账号, 模型) 组合，在 TTL 内直接判不可用，省掉
+        一次必然失败的上游往返，也避免那条失败把整个账号拖进冷却。
+        """
+        mid = str(model or "").strip().lower()
+        if not mid:
+            return True
+        entry = self.model_unusable.get(mid)
+        if not entry:
+            return True
+        now = now or time.time()
+        ttl = self.pool.config.get("model_unusable_ttl_seconds",
+                                   DEFAULTS["model_unusable_ttl_seconds"])
+        return now - float(entry[1]) >= float(ttl)
+
+    def model_unusable_reason(self, model):
+        mid = str(model or "").strip().lower()
+        entry = self.model_unusable.get(mid) or ("", 0.0)
+        return str(entry[0] or "")
+
+    def mark_model_unusable(self, model, reason):
+        mid = str(model or "").strip().lower()
+        if not mid:
+            return
+        self.model_unusable[mid] = (str(reason or "")[:160], time.time())
+
+    def mark_model_usable(self, model):
+        mid = str(model or "").strip().lower()
+        if mid:
+            self.model_unusable.pop(mid, None)
+
     def is_benefit(self, model):
         return bool(self.model_benefit.get(str(model or "").lower()))
 
@@ -663,6 +763,20 @@ class CodeArtsPool(object):
             acct.tasks_enabled = bool(entry.get("tasks_enabled", True))
             if isinstance(entry.get("checkin"), dict):
                 acct.checkin = entry["checkin"]
+            # 「账号 × 模型」不可用结论：持久化后重启仍然生效，但过期条目
+            # 直接丢掉，避免把很久以前的套餐结论带到今天。
+            raw_unusable = entry.get("model_unusable")
+            if isinstance(raw_unusable, dict):
+                cutoff = time.time() - float(self.config.get(
+                    "model_unusable_ttl_seconds",
+                    DEFAULTS["model_unusable_ttl_seconds"]))
+                for mid, val in raw_unusable.items():
+                    try:
+                        reason, at = (val or ("", 0.0))[0], float((val or ("", 0.0))[1])
+                    except Exception:
+                        continue
+                    if at >= cutoff:
+                        acct.model_unusable[str(mid).lower()] = (str(reason)[:160], at)
             accounts.append(acct)
         with self._lock:
             self.accounts = accounts
@@ -701,6 +815,8 @@ class CodeArtsPool(object):
                 "checkin": acct.checkin,
                 "note": acct.note,
                 "tasks_enabled": bool(acct.tasks_enabled),
+                "model_unusable": {mid: [reason, at]
+                                   for mid, (reason, at) in acct.model_unusable.items()},
             })
         try:
             _atomic_write(self.state_file, items)
@@ -862,11 +978,13 @@ class CodeArtsPool(object):
             if uid and uid not in exclude and (allowed_accounts is None or uid in allowed_accounts):
                 acct = self.get(uid)
                 if acct and acct.healthy(now) and acct.has_model(model) \
+                        and acct.model_usable(model, now) \
                         and acct.active_concurrent < acct.max_concurrent:
                     return acct
         candidates = [a for a in accounts
                       if a.uid not in exclude and (allowed_accounts is None or a.uid in allowed_accounts) and a.healthy(now)
-                      and a.active_concurrent < a.max_concurrent]
+                      and a.active_concurrent < a.max_concurrent
+                      and a.model_usable(model, now)]
         capable = [a for a in candidates if a.has_model(model)]
         pool = capable or candidates
         if not pool:
@@ -953,9 +1071,13 @@ class CodeArtsPool(object):
             acct.last_error = text
         if not acct.needs_relogin:
             acct.auth_err_count = min(acct.auth_err_count + 1, AUTH_ERR_CAP)
-            delay = min(AUTH_COOLDOWN_MAX,
-                        AUTH_COOLDOWN * (2 ** (acct.auth_err_count - 1)))
-            acct.cool_until = time.time() + delay
+            base = self.config.get("auth_cooldown_seconds",
+                                   DEFAULTS["auth_cooldown_seconds"])
+            cap = self.config.get("auth_cooldown_max_seconds",
+                                  DEFAULTS["auth_cooldown_max_seconds"])
+            delay = min(cap, base * (2 ** (acct.auth_err_count - 1)))
+            if delay > 0:
+                acct.cool_until = time.time() + delay
         self.save_state()
 
     def note_error(self, acct, message, soft=False, terminal=False,
@@ -965,13 +1087,25 @@ class CodeArtsPool(object):
             acct.disabled = True
             acct.disabled_reason = acct.last_error
         elif soft:
-            delay = SOFT_COOLDOWN if cooldown is None else max(0.0, float(cooldown))
-            acct.cool_until = time.time() + delay
+            if cooldown is None:
+                delay = float(self.config.get(
+                    "soft_cooldown_seconds",
+                    DEFAULTS["soft_cooldown_seconds"]))
+            else:
+                delay = max(0.0, float(cooldown))
+            if delay > 0:
+                acct.cool_until = time.time() + delay
         else:
             acct.err_count += 1
-            if acct.err_count >= ERR_THRESHOLD:
-                acct.cool_until = time.time() + ERR_COOLDOWN
+            threshold = int(self.config.get("err_threshold",
+                                            DEFAULTS["err_threshold"]))
+            if acct.err_count >= threshold:
                 acct.err_count = 0
+                delay = float(self.config.get(
+                    "err_cooldown_seconds",
+                    DEFAULTS["err_cooldown_seconds"]))
+                if delay > 0:
+                    acct.cool_until = time.time() + delay
         self.save_state()
 
 
@@ -1529,6 +1663,10 @@ def model_entries(config):
              "benefit": mid.lower() in {m.lower() for m in SEED_BENEFIT_MODELS},
              "supports_images": _known_vision(mid)}
             for mid in SEED_MODELS])])
+    if pool.accounts:
+        # 一个模型只要还有账号没被标记为「不可用」，就继续列出。
+        merged = [item for item in merged
+                  if any(acct.model_usable(item["id"]) for acct in pool.accounts)]
     now = int(time.time())
     out = []
     for item in merged:
@@ -2172,6 +2310,23 @@ def _ensure_token(acct, force=False, failed_token=None):
         acct.update_auth(token)
 
 
+def _model_unavailable_reason(message):
+    """把上游错误归类成「这个账号调不了这个模型」；不是这类就返回空串。
+
+    这类失败说的是**账号与模型的关系**，不是账号坏了：记成账号级错误会让
+    整池冷却，所以必须单独识别、只标记那一个 (账号, 模型) 组合。
+    """
+    text = str(message or "")
+    low = text.lower()
+    if "tm.000010051" in low or "无权调用该模型" in text:
+        return "当前账号无权调用该模型"
+    if "inferhub.002002009" in low or "not registered" in low:
+        return "模型未在当前账号注册"
+    if "4004.200" in low or "benefit not found" in low:
+        return "限时福利未领取或已过期"
+    return ""
+
+
 def _is_concurrency_message(message):
     text = str(message or "").lower()
     return ("并发会话" in text or "tm.00001041" in text
@@ -2337,6 +2492,16 @@ def _client_chat(acct, body, session_key):
                     time.sleep(2.0 * (attempt + 1))
                     continue
             raise
+        except (ssl.SSLError, socket.timeout, TimeoutError, ConnectionError,
+                OSError, http.client.HTTPException) as exc:
+            # 握手成功但流内首包也可能是连接层异常（SSLV3_ALERT_BAD_RECORD_MAC /
+            # IncompleteRead / RemoteDisconnected 常发生在读完 200 响应头之后）。
+            # 这一层以前是裸 `except Exception: stream.close(); raise`，异常直接
+            # 冒到上层变成 500：既不换号也不留痕。归到 CodeArtsUnavailable 之后
+            # 走正常的「换下一个号」路径，且不会把账号打进冷却。
+            stream.close()
+            raise CodeArtsUnavailable(
+                "CodeArts 响应流中断：%s" % (exc or type(exc).__name__)) from None
         except Exception:
             stream.close()
             raise
@@ -2422,6 +2587,8 @@ def open_chat(config, body, session_key=None, allowed_accounts=None):
                     raise first_exc
                 stream, used = _client_chat(acct, body, session_key)
             pool.note_success(acct)
+            # 这个号真的调通了该模型：清掉可能存在的历史「不可用」结论。
+            acct.mark_model_usable(model)
             pool.bind_session(session_key, acct.uid)
             return stream, acct, used
         except CodeArtsBadRequest:
@@ -2434,14 +2601,39 @@ def open_chat(config, body, session_key=None, allowed_accounts=None):
             exclude.add(acct.uid)
             last_error = exc
         except CodeArtsUpstreamError as exc:
+            # 「这个号调不了这个模型」≠「这个号坏了」：只标记 (账号, 模型)，
+            # 不记账号级错误。否则一条无权的模型名会连累整池冷却 10 分钟，
+            # 连正常模型一起 502。
+            model_reason = _model_unavailable_reason(str(exc))
+            if model_reason:
+                acct.mark_model_unusable(model, model_reason)
+                pool.save_state()
+                pool.release(acct)
+                exclude.add(acct.uid)
+                last_error = CodeArtsUpstreamError(
+                    "账号 %s 无法调用模型 %s：%s"
+                    % (acct.nickname or acct.uid[:8], model, model_reason),
+                    status=getattr(exc, "status", None),
+                    code=getattr(exc, "code", None))
+                continue
             soft = (exc.status == 429 or "429" in str(exc.code or ""))
-            cooldown = CREDIT_COOLDOWN if exc.code == "CREDIT_EXHAUSTED" else None
+            if exc.code == "CREDIT_EXHAUSTED":
+                cooldown = pool.config.get(
+                    "credit_cooldown_seconds",
+                    DEFAULTS["credit_cooldown_seconds"])
+            else:
+                cooldown = None
             pool.note_error(acct, str(exc), soft=soft, cooldown=cooldown)
             pool.release(acct)
             exclude.add(acct.uid)
             last_error = exc
         except CodeArtsUnavailable as exc:
-            pool.note_error(acct, str(exc), soft=True)
+            # 连接层错误（Connection reset / TLS BAD_RECORD_MAC / Remote end
+            # closed）说的是「本机到华为云的这条链路此刻不通」，不是「这个号
+            # 坏了」。旧实现把它当账号级软错误打 60 秒冷却，一次网络抖动就能
+            # 让整池账号轮着封一遍。现在只留痕不冷却：换下一个号继续试，失败
+            # 的号立刻回到候选。真正的账号级惩罚留给上游业务错误。
+            acct.last_error = str(exc)[:200]
             pool.release(acct)
             exclude.add(acct.uid)
             last_error = exc
@@ -2466,6 +2658,11 @@ def open_chat(config, body, session_key=None, allowed_accounts=None):
                            % (acct.nickname, acct.last_error or "refresh_token 已失效"))
         elif acct.cool_until > now:
             reasons.append("%s 冷却中：%s" % (acct.nickname, acct.last_error or "稍后重试"))
+        elif not acct.model_usable(model):
+            # 账号是健康的，只是这个号没这个模型。单独说清楚，别和「账号全废了」
+            # 混成一句话——客户端据此决定是换模型还是换配置。
+            reasons.append("%s 无此模型权限：%s"
+                           % (acct.nickname, acct.model_unusable_reason(model) or "该模型不可用"))
     if reasons:
         raise CodeArtsUnavailable(
             "没有可用的 CodeArts 账号：" + "；".join(reasons[:2]))
@@ -2569,6 +2766,20 @@ def _find_session(session_id=None, ticket_id=None, secret=None):
         pending = [s for s in _OAUTH_SESSIONS.values() if s.status == "pending"]
         pending.sort(key=lambda s: s.created_at, reverse=True)
         return pending[0] if pending else None
+
+
+def _only_pending_session():
+    """当前唯一一个 pending 会话；0 个或多个都返回 None。
+
+    portal 的**首次回调只带 secret + redirect**，既没有 ticket_id 也没有
+    state（实测）。那一刻会话只能靠「同时只可能有一个登录在飞」来确定归属。
+    这里刻意只在**唯一**时认领——两个登录并发时宁可拒绝，也不把 secret 塞进
+    别人的会话。
+    """
+    _gc_oauth()
+    with _OAUTH_LOCK:
+        pending = [s for s in _OAUTH_SESSIONS.values() if s.status == "pending"]
+    return pending[0] if len(pending) == 1 else None
 
 
 class _CredentialHolder(object):
@@ -2685,14 +2896,21 @@ def oauth_poll(config, session_id):
         raise CodeArtsNotFound("会话不存在或已过期，请重新发起授权")
     if session.status in ("done", "error"):
         return session.public()
+    # ticket 轮询只在 portal 已经回调过（ticket_fallback）之后才开始。
+    # 新式 OAuth 的 token 只有带 code 的那次回调才含 refresh_token，提前轮询
+    # 会抢先保存一份**没有 refresh_token 的临时凭证**，账号过一小时就死。
+    # 所以等到 portal 明确给了 secret 再轮，而且必须带 refresh_token 才落盘。
     if session.ticket_fallback:
         try:
             token = poll_ticket(session.ticket_id, session.secret)
         except CodeArtsError as exc:
-            session.status = "error"
-            session.message = str(exc)
+            # 轮询失败大多是「还没授权完」，不要立刻打成 error 终态。
+            session.message = "等待浏览器完成登录…（%s）" % str(exc)[:80]
             return session.public()
-        if token.get("user_id") and token["credentials"]["security_token"]:
+        creds = token.get("credentials") or {}
+        has_refresh = bool(token.get("refresh_token"))
+        if has_refresh and creds.get("security_token") \
+                and (token.get("user_id") or token.get("user_name")):
             _save_login(config, session, token)
         else:
             session.message = "等待浏览器完成登录…"
@@ -2775,6 +2993,14 @@ def oauth_callback_get(config, query):
             session = _find_session(ticket_id=candidate)
             if session is not None:
                 break
+    if session is None and callback_secret and not ticket_id and not state:
+        # portal 的**首次回调只带 secret + redirect**（实测）：既没有 ticket_id
+        # 也没有 state。这次回调里 portal 下发的 secret 是后面轮询
+        # /v1/login/ticket 唯一认的那一份，漏掉它就再也拿不到 token。
+        # 只在「同时只有一个 pending 会话」时认领；并发登录时宁可拒绝。
+        session = _only_pending_session()
+        if session is not None:
+            session.secret = callback_secret
     if session is None:
         return 400, "<h3>登录会话不存在或已过期，请回到看板重新发起。</h3>"
     code = value("code")
@@ -2790,10 +3016,10 @@ def oauth_callback_get(config, query):
             session.secret = secret
             session.ticket_fallback = True
             session.message = "回调已接收，继续等待授权结果…"
-            import html as html_module
-            html = ('<meta http-equiv="refresh" content="0;url=%s">'
-                    '<h3>正在继续华为云授权…</h3>' % html_module.escape(redirect, quote=True))
-            return 200, html
+            # 这里必须是**真正的 3xx 跳转**：portal 的登录链路要求这次回调
+            # 直接 307 回 redirect，用 200 + meta refresh 会让链路停在半路，
+            # 带 code 的第二次回调永远不会到达。
+            return 307, redirect
     except CodeArtsError as exc:
         session.status = "error"
         session.message = str(exc)

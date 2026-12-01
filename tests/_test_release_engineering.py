@@ -58,6 +58,11 @@ class CoreProbeTests(unittest.TestCase):
         self.assertTrue(self.add(503, expected_status=(200, 503))["ok"])
         self.assertFalse(self.add(500, expected_status=(200, 503))["ok"])
 
+    def test_account_probe_uses_the_live_panel_route(self):
+        text = read("scripts", "probe_core_interfaces.py")
+        self.assertIn('"/accounts/test"', text)
+        self.assertNotIn('"/accounts/test-all"', text)
+
 
 class WorkflowTests(unittest.TestCase):
     def test_tests_workflow_asserts_tag_against_source(self):
