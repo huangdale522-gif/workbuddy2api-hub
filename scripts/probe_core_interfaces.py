@@ -165,6 +165,20 @@ def _pick_model(models):
     return ids[0] if ids else ""
 
 
+def _media_models_expected_status(status, body):
+    """Allow the documented 400 when a text key has no media allowlist."""
+    if status != 400:
+        return None
+    try:
+        text = json.dumps(body, ensure_ascii=False)
+    except (TypeError, ValueError):
+        text = str(body)
+    if ("模型白名单不包含任何该出口的媒体模型" in text
+            or "NO_MEDIA_MODEL" in text):
+        return (200, 400)
+    return None
+
+
 def probe_key(report, base, entry, spend_image=False, spend_video=False,
               timeout=90):
     label = _mask_key(entry)
@@ -256,8 +270,12 @@ def probe_key(report, base, entry, spend_image=False, spend_video=False,
         base, "GET", "/v1/media/models", key=key, timeout=timeout)
     media = [item.get("id") for item in (body.get("models") or [])
              if isinstance(item, dict)]
+    expected_status = _media_models_expected_status(status, body)
+    detail = "%d models" % len(media)
+    if expected_status:
+        detail += "; expected permission-filtered 400"
     report.add(label, "media/models", status, elapsed,
-               "%d models" % len(media))
+               detail, expected_status=expected_status)
 
     status, body, elapsed = _json_request(
         base, "GET", "/v1/media/tasks?limit=5", key=key, timeout=timeout)

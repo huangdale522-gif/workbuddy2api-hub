@@ -7,6 +7,7 @@ import os
 import sys
 import tempfile
 import unittest
+from datetime import datetime
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -29,7 +30,9 @@ class LogStoreIdleCacheTests(unittest.TestCase):
     def _entry(self, idx):
         return {
             "id": idx,
-            "ts": "2026-12-01T09:00:00",
+            # Keep the fixture inside the seven-day retention window regardless
+            # of when the release suite is run.
+            "ts": datetime.now().replace(microsecond=0).isoformat(),
             "time": "09:00:00",
             "level": "INFO",
             "tag": "system",

@@ -14,6 +14,8 @@ Only the Python standard library is required.
 Launchers: start-wb-proxy.bat / start-wb-proxy-lan.bat on Windows,
 start-wb-proxy.command (or ./start-wb-proxy.sh) on macOS/Linux.
 """
+# Reload reuses the module dictionary. Clear the marker before doing any work.
+_GATEWAY_MODULE_READY = False
 import argparse
 import base64
 import bisect
@@ -36,6 +38,7 @@ import math
 import os
 import queue
 import random
+import secrets
 # 单请求体上限。默认值从 50MB 收紧到 16MB，是「内存护栏」：body 先整体读成 bytes、
 # 再 decode 成 str、再 json.loads 成对象，实测 50MB body 的 decode+parse 峰值约
 # 109MB、单请求峰值约 160MB；而读 body 发生在 chat 信号量 acquire 之前、线程数又
@@ -66,6 +69,15 @@ except ValueError:
 CHAT_SLOT_WAIT_SECONDS = float(os.environ.get("WB_CHAT_SLOT_WAIT", 30))
 import socket
 import sys
+if __name__ == "__main__":
+    # `python -m wb_proxy` / `python wb_proxy.py` execute this file as `__main__`,
+    # never under `sys.modules["wb_proxy"]`. Aliasing it up front ensures every
+    # helper module resolves the live running module instead of loading a second
+    # empty copy with POOL=None. Guarding on `__dict__ is globals()` also stops
+    # external plain-dict `exec` wrappers from binding `wb_proxy` to a stub.
+    _main_mod = sys.modules.get(__name__)
+    if _main_mod is not None and getattr(_main_mod, "__dict__", None) is globals():
+        sys.modules.setdefault("wb_proxy", _main_mod)
 import threading
 import time
 import urllib.error
@@ -78,6 +90,7 @@ import wb_atrest
 import wb_catalog
 import wb_client_aliases
 import wb_codearts
+import wb_realm_fallback
 import wb_egress
 import wb_ipintel
 import wb_logstore
@@ -95,12 +108,14 @@ import wb_usage_io
 import wb_keyquota
 from wb_usage_board import UsageBoard
 import wb_settings
+import wb_image_format
 import wb_webprompts
 import wb_tiers
 import wb_upstream_pool
 import wb_webtools
 import wb_identity
 import wb_model_fallback
+import wb_stats_alias
 import wb_prompt
 import wb_rescue
 import wb_modelsdev
@@ -363,17 +378,21 @@ MCP_PATH = "/mcp"
 #: MCP 的 initialize 会把这整段塞给客户端，所以它要能独立看懂：讲清能用什么、
 #: 哪一步要花钱、产物多久失效。写得像给同事留的便条，而不是 API 文档摘要。
 MCP_INSTRUCTIONS = """\
-本网关把 WorkBuddy 的生图 / 改图 / 生视频能力包装成 MCP 工具，鉴权与 REST 相同
+本网关把 WorkBuddy 的生图 / 改图 / 生视频与只读额度预检能力包装成 MCP 工具，鉴权与 REST 相同
 （Authorization: Bearer <网关 API Key>）。
 
 用法要点：
 1. 先用 list_generation_models 看当前区有哪些模型、各自约束与实测单价。
-2. generate_image / edit_image 是同步调用，一次约 5.7 积分/张，返回 COS 签名 URL
+2. 长任务开跑前可调用只读预检工具：
+   - get_credit_balance：读取本地缓存的账户积分余额汇总（balance=null 表示尚无有效快照，不代表 0）；
+   - get_model_remaining：读取本地 24h 滚动模型剩余额度估算与可用/冷却账号分布（model 支持小写子串匹配）。
+   两个预检工具均只读本地缓存、不发上游请求、不消耗积分。
+3. generate_image / edit_image 是同步调用，一次约 5.7 积分/张，返回 COS 签名 URL
    （约 24 小时失效），要长期保留请及时下载；需要二进制就传 response_format=b64_json。
-3. generate_video 默认立即返回任务号（202），再用 get_video_task 轮询；传 wait=true
+4. generate_video 默认立即返回任务号（202），再用 get_video_task 轮询；传 wait=true
    才阻塞到出片（可能几十秒到几分钟，一条 5 秒视频约 57~129 积分）。
-4. 模型名使用该出口的上游真实 id；出口由 API Key 绑定或面板默认出口决定。
-5. strip_watermark 是**本地后处理**，不消耗上游积分，但要求画面底部本来就有一条
+5. 模型名使用该出口的上游真实 id；出口由 API Key 绑定或面板默认出口决定。
+6. strip_watermark 是**本地后处理**，不消耗上游积分，但要求画面底部本来就有一条
    纯白留白（生图常见的水印区）。没有留白会回 422 并给出实测数字，这时先用
    edit_image 把画面下方约 1/3 涂成纯白，再来裁。
 
@@ -2251,7 +2270,30 @@ def upstream_failure_response(handler, model, exc, t_start, key_id=None):
     判断；收到这里后，状态码只有一个决定点，用量行与客户端看到的是同一个。
     """
     message = str(exc)
-    status = 503 if message.startswith("no usable account") else 502
+    # 上游 400/422 是「这个请求本身不对」（模型名该出口不认识、参数非法），
+    # 换账号也修不好，把它报成 502 只会让客户端以为链路故障、反复重试。
+    # 保持 4xx 并把上游原话带回去，客户端才看得懂该改什么。
+    upstream_code = getattr(exc, "code", None)
+    if upstream_code in (400, 422):
+        detail = ""
+        try:
+            raw = read_http_error(exc, 300)
+            detail = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw or "")
+        except Exception:
+            detail = ""
+        record_error(model, 400, message, elapsed_ms=int((time.time() - t_start) * 1000),
+                     account=getattr(exc, "account_uid", None), key=key_id)
+        return handler._error(
+            400, "upstream rejected the request: %s%s"
+            % (message, (" - " + detail.strip()) if detail.strip() else ""),
+            "invalid_request_error")
+    if message.startswith("no usable account"):
+        status = 503
+    else:
+        # 上游 5xx（如 CodeArts 504 Backend timeout）如实透传对应状态码，
+        # 不再一律压成 502——否则客户端把「后端超时」误当网关故障。
+        passthrough = getattr(exc, "http_status", None)
+        status = passthrough if isinstance(passthrough, int) and 500 <= passthrough <= 599 else 502
     record_error(model, status, message,
                  elapsed_ms=int((time.time() - t_start) * 1000),
                  account=getattr(exc, "account_uid", None),
@@ -2259,7 +2301,9 @@ def upstream_failure_response(handler, model, exc, t_start, key_id=None):
     if status == 503:
         return handler._error(503, message +
                               " - add or enable one at the dashboard (/)")
-    return handler._error(502, "upstream unreachable: %s" % exc)
+    if status == 504:
+        return handler._error(504, "upstream timeout: %s" % exc)
+    return handler._error(status, "upstream unreachable: %s" % exc)
 
 
 def record_error(model, status, message, elapsed_ms=None, account=None,
@@ -2380,7 +2424,46 @@ _perf_cache = {}
 _perf_lock = threading.Lock()
 
 
-def _perf_stats_scope(sample, realm, range, since, until):
+def _stats_settings():
+    """一次面板扫描只读一份 settings；别名、估价与缓存签名同源。"""
+    existing = getattr(_usage_scan_local, "stats", None)
+    if existing is not None:
+        return existing
+    data = wb_settings.load(ACCOUNTS_DIR)
+    pricing_on = wb_pricing.pricing_enabled(ACCOUNTS_DIR, settings=data)
+    aliases = wb_settings.stats_model_aliases(ACCOUNTS_DIR, settings=data)
+    estimate = bool(pricing_on and wb_settings.codearts_pricing_estimate_enabled(
+        ACCOUNTS_DIR, settings=data))
+    payload = json.dumps({"aliases": aliases, "pricing": pricing_on,
+                          "estimate": estimate}, ensure_ascii=True,
+                         sort_keys=True, separators=(",", ":"))
+    return {"pricing_on": pricing_on, "aliases": aliases, "estimate": estimate,
+            "key": hashlib.sha256(payload.encode("ascii")).hexdigest()}
+
+
+def _stats_scan(stats=None):
+    """Share one immutable settings snapshot with every fold in this thread."""
+    existing = getattr(_usage_scan_local, "stats", None)
+    if existing is not None:
+        return existing, False
+    stats = _stats_settings() if stats is None else stats
+    _usage_scan_local.stats = stats
+    return stats, True
+
+
+def _pricing_aliases(pricing):
+    return pricing[4] if pricing is not None and len(pricing) > 4 else None
+
+
+def _pricing_estimate(pricing):
+    return bool(pricing[5]) if pricing is not None and len(pricing) > 5 else False
+
+
+def _pricing_stats_key(pricing):
+    return pricing[6] if pricing is not None and len(pricing) > 6 else None
+
+
+def _perf_stats_scope(sample, realm, range, since, until, stats=None):
     """(过滤用的 realm, since, until, 缓存键) —— perf_stats() 与它的 ETag 共用。
 
     抽出来只为一件事：取数和派生 ETag 必须走**同一套**键。两边各写一份的话，
@@ -2394,10 +2477,12 @@ def _perf_stats_scope(sample, realm, range, since, until):
         # this week and this month overlap, so a flag cannot tell them apart
         # and one window's latency would be served under the other's label.
         key = (int(sample), r or "all",
-               lo if lo is not None else -1, hi if hi is not None else -1)
+               lo if lo is not None else -1, hi if hi is not None else -1,
+               (stats or _stats_settings())["key"])
     except Exception:
         key = (5000, r or "all",
-               lo if lo is not None else -1, hi if hi is not None else -1)
+               lo if lo is not None else -1, hi if hi is not None else -1,
+               (stats or _stats_settings())["key"])
     return r, lo, hi, key
 
 
@@ -2410,13 +2495,14 @@ def perf_stats(sample=5000, realm=None, ttl=None, range=None, since=None, until=
     keeps a ring of the last `sample` rows per (sample, realm, window) key and
     only folds the bytes appended since the last rebuild (see there)."""
     ttl = _STATS_TTL if ttl is None else ttl
-    r, lo, hi, key = _perf_stats_scope(sample, realm, range, since, until)
+    stats = _stats_settings()
+    r, lo, hi, key = _perf_stats_scope(sample, realm, range, since, until, stats)
     now = time.time()
     with _perf_lock:
         hit = _perf_cache.get(key)
         if hit is not None and (now - hit[0]) < ttl:
             return hit[1]
-        data = _perf_stats_incremental(key, key[0], r, lo, hi)
+        data = _perf_stats_incremental(key, key[0], r, lo, hi, stats=stats)
         _perf_cache[key] = (time.time(), data)
     return data
 
@@ -2436,8 +2522,9 @@ def perf_stats_etag(sample=5000, realm=None, range=None, since=None, until=None)
     return _cache_etag("perf", repr(key), hit[0])
 
 
-def _perf_stats_uncached(sample=5000, realm=None, since=None, until=None):
+def _perf_stats_uncached(sample=5000, realm=None, since=None, until=None, stats=None):
     """Latency percentiles + derived rates, computed from the JSONL log."""
+    aliases = (stats or _stats_settings())["aliases"]
     ttfts, gens, walls, rates, hits, tok_rates = [], [], [], [], [], []
     total = ok = err = aborted = 0
     # 按模型聚合性能指标
@@ -2489,7 +2576,7 @@ def _perf_stats_uncached(sample=5000, realm=None, since=None, until=None):
         # Every row reaches the model bucket, whatever its outcome, so a model
         # that only ever saw cancellations still shows up with a zero success
         # count instead of silently vanishing from the per-model table.
-        m_id = r.get("model") or "unknown"
+        m_id = wb_stats_alias.canonical(r.get("model"), table=aliases) or "unknown"
         r_realm = row_realm(r)
         mb = m_buckets.setdefault(m_id, {"total": 0, "ok": 0, "err": 0, "aborted": 0,
                                         "ttfts": [], "gens": [], "walls": [],
@@ -2840,7 +2927,7 @@ def _perf_line_entry(state, line):
         return (at,)
     if until and at_value > until:
         return (at,)
-    return (at, r.get("model") or "unknown", row_realm(r),
+    return (at, wb_stats_alias.canonical(r.get("model"), table=state.get("aliases")) or "unknown", row_realm(r),
             r.get("account") or "(unattributed)", row_outcome(r),
             r.get("elapsed_ms"), r.get("ttft_ms"), r.get("gen_ms"),
             r.get("tokens_per_sec"), r.get("cache_hit_pct"))
@@ -3072,11 +3159,12 @@ def _log_complete_frontier(path=None):
     return 0
 
 
-def _perf_rebuild(key, sample, realm, since, until):
+def _perf_rebuild(key, sample, realm, since, until, stats=None):
     """冷启动 / 位置校验不过：从日志尾部的 sample 行重建环形状态。"""
     state = {"sample": sample, "realm": realm, "since": since, "until": until,
              "key": None, "offset": 0, "tail": b"", "ring": deque(),
              "n_at": 0, "pending": False, "pending_raw": None,
+             "aliases": (stats or _stats_settings())["aliases"],
              "agg": _perf_new_agg(), "at": 0.0,
              "dirty": True, "payload": None}
     raw_lines = _tail_lines(USAGE_LOG, sample)
@@ -3121,7 +3209,7 @@ def _perf_trim_states():
         del _perf_state[oldest]
 
 
-def _perf_stats_incremental(key, sample, realm, since, until):
+def _perf_stats_incremental(key, sample, realm, since, until, stats=None):
     """perf_stats 的增量重建：输出与 _perf_stats_uncached 逐字节一致。
 
     必须在 _perf_lock 里调用（perf_stats 就是这么调的，与"重建在锁里做"的
@@ -3133,7 +3221,7 @@ def _perf_stats_incremental(key, sample, realm, since, until):
         if state is None or not _log_resume_ok(state, log_key):
             # 没有状态，或日志被截断/换掉/同尺寸重写（P:2525-2540 那套位置
             # 校验）：从尾部样本重建。
-            state = _perf_rebuild(key, sample, realm, since, until)
+            state = _perf_rebuild(key, sample, realm, since, until, stats=stats)
         else:
             if _perf_fold(state):
                 state["dirty"] = True
@@ -3153,7 +3241,7 @@ def _perf_stats_incremental(key, sample, realm, since, until):
         # 给出正确载荷；旧实现遇到同样的输入会抛一样的异常，这里不会更差。
         _perf_state.pop(key, None)
         log("perf incremental failed, falling back to full scan: %s" % exc)
-        return _perf_stats_uncached(sample, realm, since=since, until=until)
+        return _perf_stats_uncached(sample, realm, since=since, until=until, stats=stats)
 
 
 _snap_cache = {}
@@ -3358,7 +3446,7 @@ def apply_daily_credit_limit(refresh=False):
 
 
 def apply_reserve_credits(refresh=False):
-    """Publish the reserve and, only when it is on, the realm free ids.
+    """Publish the reserve and the realm free ids when needed.
 
     This reuses the existing 60-second local catalogue cache; it never folds
     usage logs or adds network work. The settings-save path passes refresh=True
@@ -3368,10 +3456,15 @@ def apply_reserve_credits(refresh=False):
         return 0
     values = wb_settings.limit_values(ACCOUNTS_DIR, "reserve_credits")
     on = any(value > 0 for value in values.values())
-    if not on and not refresh:
+    now = time.time()
+    has_balance_parked = any(
+        float(getattr(a, "balance_until", 0.0) or 0.0) > now
+        for a in getattr(POOL, "accounts", ()) or ()
+    )
+    if not on and not refresh and not has_balance_parked:
         return values
     return POOL.apply_reserve_credits(
-        values, free_models_by_realm() if on else None)
+        values, free_models_by_realm() if (on or has_balance_parked) else None)
 
 
 def apply_model_daily_token_limit(refresh=False):
@@ -4747,7 +4840,7 @@ def free_model_candidates(realm="intl"):
     return out
 
 
-def _usage_snapshot_scope(realm, range, since, until):
+def _usage_snapshot_scope(realm, range, since, until, stats=None):
     """(过滤用的 realm, since, until, 缓存键) —— usage_snapshot() 与它的 ETag 共用。
 
     同 _perf_stats_scope()：键只允许有一个来源，否则 ETag 可能指向另一条缓存。
@@ -4756,8 +4849,9 @@ def _usage_snapshot_scope(realm, range, since, until):
     lo, hi = range_window(range, since, until)
     # Bounds, not a today/all flag: this week and this month overlap, so a
     # flag would let one window serve the other's totals from the cache.
-    key = "%s|%s|%s" % (r or "all",
-                        lo if lo is not None else "", hi if hi is not None else "")
+    key = "%s|%s|%s|%s" % (r or "all",
+                           lo if lo is not None else "", hi if hi is not None else "",
+                           (stats or _stats_settings())["key"])
     return r, lo, hi, key
 
 
@@ -4770,13 +4864,14 @@ def usage_snapshot(realm=None, ttl=None, range=None, since=None, until=None):
     of the same file.
     """
     ttl = _STATS_TTL if ttl is None else ttl
-    r, lo, hi, key = _usage_snapshot_scope(realm, range, since, until)
+    stats = _stats_settings()
+    r, lo, hi, key = _usage_snapshot_scope(realm, range, since, until, stats)
     now = time.time()
     with _snap_lock:
         hit = _snap_cache.get(key)
         if hit is not None and (now - hit[0]) < ttl:
             return hit[1]
-        data = _usage_snapshot_uncached(r, since=lo, until=hi)
+        data = _usage_snapshot_uncached(r, since=lo, until=hi, stats=stats)
         _snap_cache[key] = (time.time(), data)
     return data
 
@@ -4931,47 +5026,43 @@ def _log_resume_ok(state, log_key, path=None):
     return _log_tail_signature(state["offset"], path) == state["tail"]
 
 
-def _pricing_inputs(pricing_on=None):
-    """Everything cost_for_row() reads besides the row itself.
-
-    Identity, not equality: wb_pricing caches each of these behind its own
-    file key, so an edited file hands back a different object, and comparing
-    identities keeps the check off the refresh path - walking the whole price
-    table to notice a change would cost more than the change does. Holding the
-    objects here is also what makes the test sound: a live object cannot have
-    its id handed to a replacement.
-
-    With the master switch off cost_for_row() never opens a table at all, so
-    the flag is the whole input. It is read through the same no-argument
-    call cost_for_row() makes - passing a directory here would answer from
-    a different settings file whenever the two disagree, and the fingerprint
-    would then watch an input the fold never read.
-    """
-    # pricing_on 由调用方传入时不再自己问一次总开关：一次扫描里它只该被问一次
-    # （见 _usage_snapshot_uncached / _compute_usage_analytics_uncached），指纹
-    # 与折叠读到的因此是同一个值。
+def _pricing_inputs(pricing_on=None, stats=None):
+    """Capture every per-scan pricing/settings input once, including its signature."""
     try:
-        if not (wb_pricing.pricing_enabled() if pricing_on is None else pricing_on):
-            return (False, None, None, None)
-        return (True,
-                wb_pricing.load_policies() or _EMPTY_POLICIES,
-                wb_pricing.load_timeline() or _EMPTY_TIMELINE,
-                wb_pricing.load_pricing())
+        stats = _stats_settings() if stats is None else stats
+        enabled = stats["pricing_on"] if pricing_on is None else bool(pricing_on)
+        aliases = stats["aliases"]
+        estimate = bool(enabled and stats["estimate"])
+        key = stats["key"]
+        if enabled != stats["pricing_on"]:
+            raw = json.dumps({"aliases": aliases, "pricing": enabled,
+                              "estimate": estimate}, sort_keys=True,
+                             separators=(",", ":"))
+            key = hashlib.sha256(raw.encode("ascii")).hexdigest()
+        if not enabled:
+            return (False, None, None, None, aliases, False, key)
+        policies = wb_pricing.load_policies() or _EMPTY_POLICIES
+        timeline = wb_pricing.load_timeline() or _EMPTY_TIMELINE
+        doc = wb_pricing.load_pricing()
+        if estimate:
+            # Opt-in only: CodeArts sentinel rows dynamically consult these
+            # tables, so persisted folds must prove the same content survived.
+            digest = "|".join(_object_digest(value) or "-"
+                              for value in (policies, timeline, doc))
+            key = hashlib.sha256((key + "|" + digest).encode("ascii")).hexdigest()
+        return (True, policies, timeline, doc, aliases, estimate, key)
     except Exception as exc:
         log("pricing inputs unreadable: %s" % exc)
         return None
 
 
 def _pricing_unchanged(previous, current):
-    """True when two _pricing_inputs() tuples describe the same prices.
-
-    只留给行级结果记忆（_row_cost_remember）：那里按「价表代次」整表判定，
-    保守但正确。状态指纹走 _pricing_used_unchanged()（T15 的收窄判定）。
-    """
+    """True only when both scans captured the same tables and settings."""
     if previous is None or current is None:
         return False
     return (previous[0] == current[0] and previous[1] is current[1]
-            and previous[2] is current[2] and previous[3] is current[3])
+            and previous[2] is current[2] and previous[3] is current[3]
+            and _pricing_stats_key(previous) == _pricing_stats_key(current))
 
 
 # ---------------------------------------------------------------------------
@@ -5183,7 +5274,7 @@ def _priced_note(priced, row, cost, pricing):
     if source == "builtin":
         # 解析结果没进 cost（pid 为空、或它的策略查不到，两条都落到内置快照）：
         # 再问一次时间线，把「解析出没出 pid / 是不是回填」记准。
-        resolved, scan_backfilled = wb_pricing.policy_ref_at(at, model)
+        resolved, scan_backfilled = wb_pricing.policy_ref_at(at, model, timeline=pricing[2])
         if resolved is None:
             # 整条时间线都没提到这个模型：解析扫过全部行，之后任何时刻补一
             # 行都会改变结果，所以它按「整条时间线里提到它的行」记账。
@@ -5639,30 +5730,25 @@ def _cost_from_memo(entry):
 
 
 def _row_cost(row, pricing, pricing_on):
-    """一行的估算成本，跨视图复用（见「行级结果记忆」一节）。
-
-    pricing 是本次扫描开头取到的 _pricing_inputs() 元组：命中要求条目与它
-    同代。pricing 为 None（价表读不出来）时不进表，照旧每行现算——那条路径
-    本来就不该被记忆；空行（falsy row）同理，它走的是原函数的短路分支。
-
-    返回的形状与 wb_pricing.cost_for_row(..., details=False) 逐键相同；命中
-    时按条目重建一份，调用方拿到的是自己的副本，与现算路径一致。
-    """
+    """Price one row using the exact alias/estimate/tables captured by its scan."""
+    estimate = _pricing_estimate(pricing)
+    tables = pricing[:4] if pricing is not None else None
     if pricing is None or not row:
-        return wb_pricing.cost_for_row(row, details=False, enabled=pricing_on)
+        return wb_pricing.cost_for_row(row, details=False, enabled=pricing_on,
+                                       estimate=estimate, tables=tables)
     key = (row.get("model"), row.get("cost_policy"), row.get("at"),
            row.get("prompt_tokens"), row.get("cached_tokens"),
-           row.get("completion_tokens"))
+           row.get("completion_tokens"), estimate)
     memo = _row_cost_memo
     try:
         entry = memo.get(key)
     except TypeError:
-        # 不可哈希的字段（坏行）：原函数到 (doc.get("models") or {}).get(model)
-        # 那一步也会抛 TypeError，这里不抢先，交给它
-        return wb_pricing.cost_for_row(row, details=False, enabled=pricing_on)
+        return wb_pricing.cost_for_row(row, details=False, enabled=pricing_on,
+                                       estimate=estimate, tables=tables)
     if entry is not None and _pricing_unchanged(entry[0], pricing):
         return _cost_from_memo(entry)
-    cost = wb_pricing.cost_for_row(row, details=False, enabled=pricing_on)
+    cost = wb_pricing.cost_for_row(row, details=False, enabled=pricing_on,
+                                   estimate=estimate, tables=tables)
     _row_cost_remember(key, pricing, cost)
     return cost
 
@@ -5736,7 +5822,7 @@ def _fold_usage_snapshot(row, snap, r, since, until, pricing_on=None, also=None,
         # 不碰价，所以不记）。记的是这次折叠真正读到的价，价表无关的变动
         # 因此不再判废这条状态（见「用到的价」状态指纹一节）。
         _priced_note(priced, row, cost, pricing)
-    model = row.get("model")
+    model = wb_stats_alias.canonical(row.get("model"), table=_pricing_aliases(pricing))
     targets = (snap,) if not also else (snap,) + tuple(also)
     if outcome != "completed":
         for tgt in targets:
@@ -5814,7 +5900,8 @@ def _usage_snap_state_advance(r, pricing_on):
                                         "pricing": None, "realm": None,
                                         "tail": b"", "days": {}, "days_floor": None,
                                         "hours_floor_at": None,
-                                        "hits": [], "hits_overflow": False}
+                                        "hits": [], "hits_overflow": False,
+                                        "stats_key": None}
     pricing = _pricing_inputs(pricing_on)
     realm = _realm_inputs()
     log_key = _usage_log_key()
@@ -5830,11 +5917,13 @@ def _usage_snap_state_advance(r, pricing_on):
                           "hits": [], "hits_overflow": False, "pricing": fresh})
     elif (not _pricing_used_unchanged(state["pricing"], pricing)
             or state["realm"] != realm
+            or state.get("stats_key") != _pricing_stats_key(pricing)
             or not _log_resume_ok(state, log_key)):
         state.update({"snap": _empty_stats(), "offset": 0, "tail": b"",
                       "days": {}, "days_floor": None, "hours_floor_at": None,
                       "hits": [], "hits_overflow": False, "pricing": fresh})
-    state.update({"realm": realm, "key": log_key})
+    state.update({"realm": realm, "key": log_key,
+                  "stats_key": _pricing_stats_key(pricing)})
     return pricing
 
 
@@ -6158,39 +6247,44 @@ def _usage_snapshot_window(r, since, until, pricing_on=None):
     return _scan_usage_snapshot_window(r, since, until, pricing_on)
 
 
-def _usage_snapshot_uncached(realm=None, since=None, until=None):
+def _usage_snapshot_uncached(realm=None, since=None, until=None, stats=None):
     # None means every realm; usage_snapshot() has already mapped "all"
     # onto it, so the filter below is simply skipped.
-    r = realm
-    rep = POOL.representative(realm=r) if POOL else current_account()
-    # 总开关整扫只问一次，值一路传进折叠与价格指纹：每行重问一次就是每行一次
-    # os.stat，2.7 万行上很可观（见 tests/_test_usage_aggregate_fold.py）。
-    pricing_on = wb_pricing.pricing_enabled()
-    if since is None and until is None:
-        # An open window covers every row, and the rows only ever arrive at
-        # the end of the log, so the all-time totals are carried over from the
-        # last fold and only the rows appended since then are read.
-        snap = _usage_alltime_snapshot(r, pricing_on)
-    else:
-        snap = _usage_snapshot_window(r, since, until, pricing_on)
-    snap["started"] = _usage.get("started", time.time())
-    snap["since"] = wb_time.iso_seconds(snap.get("started", time.time()))
-    snap["log_file"] = USAGE_LOG
-    snap["realm"] = r or "all"
-    # Cost figures are CNY; the panel divides by this rate to show USD
-    # without a round trip.
-    snap["usd_cny"] = wb_pricing.usd_cny()
-    snap["accounts_map"] = {a.uid: {"nickname": a.nickname, "realm": a.realm} for a in POOL.accounts} if POOL else {}
-    snap["account"] = {
-        "uid": (rep.uid if rep else ""),
-        "domain": (rep.domain if rep else ""),
-        "issuer": (wb_accounts.jwt_issuer(rep.access_token) if rep else ""),
-        "credential_file": (os.path.basename(rep.path) if rep and rep.path else ""),
-        "expires_at": (rep.expires_at if rep else 0),
-        "accounts": (len(POOL.accounts) if POOL else 0),
-        "accounts_ready": (POOL.count_ready() if POOL else 0),
-    }
-    return snap
+    stats, stats_owned = _stats_scan(stats)
+    try:
+        r = realm
+        rep = POOL.representative(realm=r) if POOL else current_account()
+        # 总开关整扫只问一次，值一路传进折叠与价格指纹：每行重问一次就是每行一次
+        # os.stat，2.7 万行上很可观（见 tests/_test_usage_aggregate_fold.py）。
+        pricing_on = stats["pricing_on"]
+        if since is None and until is None:
+            # An open window covers every row, and the rows only ever arrive at
+            # the end of the log, so the all-time totals are carried over from the
+            # last fold and only the rows appended since then are read.
+            snap = _usage_alltime_snapshot(r, pricing_on)
+        else:
+            snap = _usage_snapshot_window(r, since, until, pricing_on)
+        snap["started"] = _usage.get("started", time.time())
+        snap["since"] = wb_time.iso_seconds(snap.get("started", time.time()))
+        snap["log_file"] = USAGE_LOG
+        snap["realm"] = r or "all"
+        # Cost figures are CNY; the panel divides by this rate to show USD
+        # without a round trip.
+        snap["usd_cny"] = wb_pricing.usd_cny()
+        snap["accounts_map"] = {a.uid: {"nickname": a.nickname, "realm": a.realm} for a in POOL.accounts} if POOL else {}
+        snap["account"] = {
+            "uid": (rep.uid if rep else ""),
+            "domain": (rep.domain if rep else ""),
+            "issuer": (wb_accounts.jwt_issuer(rep.access_token) if rep else ""),
+            "credential_file": (os.path.basename(rep.path) if rep and rep.path else ""),
+            "expires_at": (rep.expires_at if rep else 0),
+            "accounts": (len(POOL.accounts) if POOL else 0),
+            "accounts_ready": (POOL.count_ready() if POOL else 0),
+        }
+        return snap
+    finally:
+        if stats_owned:
+            del _usage_scan_local.stats
 def _tail_lines(path, max_lines, chunk=256 * 1024):
     """Return up to the last `max_lines` non-empty lines, oldest first.
 
@@ -8788,7 +8882,7 @@ _analytics_cache = {}
 _analytics_lock = threading.Lock()
 
 
-def _analytics_scope(realm, range, since, until):
+def _analytics_scope(realm, range, since, until, stats=None):
     """(since, until, 缓存键) —— compute_usage_analytics() 与它的 ETag 共用。
 
     注意键里用的是**原始** realm（`realm or "all"`），与这个接口一直以来的键
@@ -8796,8 +8890,9 @@ def _analytics_scope(realm, range, since, until):
     换了一条缓存键。
     """
     lo, hi = range_window(range, since, until)
-    cache_key = "%s|%s|%s" % (realm or "all",
-                              lo if lo is not None else "", hi if hi is not None else "")
+    cache_key = "%s|%s|%s|%s" % (realm or "all",
+                                 lo if lo is not None else "", hi if hi is not None else "",
+                                 (stats or _stats_settings())["key"])
     return lo, hi, cache_key
 
 
@@ -8815,12 +8910,14 @@ def compute_usage_analytics(ttl=None, realm=None, range=None, since=None, until=
     """
     ttl = _STATS_TTL if ttl is None else ttl
     now = time.time()
-    lo, hi, cache_key = _analytics_scope(realm, range, since, until)
+    stats = _stats_settings()
+    lo, hi, cache_key = _analytics_scope(realm, range, since, until, stats)
     with _analytics_lock:
         entry = _analytics_cache.get(cache_key)
         if entry is not None and (now - entry["at"]) < ttl:
             return entry["data"]
-        data = _compute_usage_analytics_uncached(realm=realm_scope(realm), since=lo, until=hi)
+        data = _compute_usage_analytics_uncached(realm=realm_scope(realm), since=lo, until=hi,
+                                                stats=stats)
         _analytics_cache[cache_key] = {"at": time.time(), "data": data}
     return data
 
@@ -9111,7 +9208,7 @@ def _fold_usage_analytics(row, realm, maps, half, pricing_on=None, also=None,
     vals = _analytics_row_values(row)
     sample_tokens = _model_credit_sample_tokens(row, outcome, vals)
     acct_uid = row.get("account") or "(unattributed)"
-    m_id = row.get("model") or "(unknown)"
+    m_id = wb_stats_alias.canonical(row.get("model"), table=_pricing_aliases(pricing)) or "(unknown)"
     # A row written before this feature existed has no `key` field at all; a
     # row from a deployment that never configured a key has one, and it is
     # empty.
@@ -9224,7 +9321,8 @@ def _analytics_state_advance(realm, pricing_on=None):
                                            "tail": b"", "days": {},
                                            "days_floor": None, "max_at": 0,
                                            "hours_keep": True,
-                                           "hits": [], "hits_overflow": False}
+                                           "hits": [], "hits_overflow": False,
+                                           "stats_key": None}
     pricing = _pricing_inputs(pricing_on)
     realm_inputs = _realm_inputs()
     log_key = _usage_log_key()
@@ -9238,11 +9336,13 @@ def _analytics_state_advance(realm, pricing_on=None):
                           "hits": [], "hits_overflow": False, "pricing": fresh})
     elif (not _pricing_used_unchanged(state["pricing"], pricing)
             or state["realm"] != realm_inputs
+            or state.get("stats_key") != _pricing_stats_key(pricing)
             or not _log_resume_ok(state, log_key)):
         state.update({"maps": _new_analytics_maps(), "offset": 0, "tail": b"",
                       "days": {}, "days_floor": None, "max_at": 0,
                       "hits": [], "hits_overflow": False, "pricing": fresh})
-    state.update({"realm": realm_inputs, "key": log_key})
+    state.update({"realm": realm_inputs, "key": log_key,
+                  "stats_key": _pricing_stats_key(pricing)})
     return pricing
 
 
@@ -11058,56 +11158,61 @@ def _finalize_analytics_stat(stat_obj):
         stat_obj["elapsed_ms_avg"] = round(stat_obj["elapsed_sum"] / stat_obj["elapsed_n"]) if stat_obj["elapsed_n"] > 0 else 0
         return stat_obj
 
-def _compute_usage_analytics_uncached(realm=None, since=None, until=None):
-    """Detailed analytics for Token, Cache, and Reasoning metrics page."""
-    # 与 /usage 快照同一条规矩：一次扫描里总开关只问一次，值传进折叠与指纹。
-    pricing_on = wb_pricing.pricing_enabled()
-    all_maps, offset = _analytics_all_time(realm, pricing_on)
-    if since is None and until is None:
-        # An open window covers every row, so the windowed half is the
-        # all-time fold over again; the merge copies the two apart.
-        win_maps = all_maps
-    else:
-        # The all-time half is not re-folded: the windowed half comes from
-        # the day buckets that fold advanced (or, failing that, from a pass
-        # that stops where that fold stopped), so one page never mixes two
-        # reads.
-        win_maps = _analytics_window(realm, since, until, offset, pricing_on)
-    parts = _merge_analytics_halves(all_maps, win_maps)
-    acct_map = parts["accts"]
-    model_map = parts["models"]
-    key_map = parts["keys"]
-    _enrich_accounts_from_pool(acct_map, realm=realm)
-    all_summary = parts["summary"]
-    window_summary = parts["window_summary"]
-    _finalize_analytics_stat(all_summary)
-    _finalize_analytics_stat(window_summary)
-    for a in acct_map.values():
-        _finalize_analytics_stat(a["window"])
-        _finalize_analytics_stat(a["all_time"])
-    for m in model_map.values():
-        _finalize_analytics_stat(m["window"])
-        _finalize_analytics_stat(m["all_time"])
-    accts_list = sorted(acct_map.values(), key=lambda a: (-a["window"]["total_tokens"], -a["all_time"]["total_tokens"]))
-    models_list = sorted(model_map.values(), key=lambda m: (-m["window"]["total_tokens"], -m["all_time"]["total_tokens"]))
-    keys_list = _build_key_rows(key_map, realm=realm)
-    return {
-        # The resolved window travels with the payload so the page can label
-        # its first column from what the server actually applied, not from
-        # what the panel hoped it sent.
-        "window": {"since": since, "until": until},
-        "realm": realm or "all",
-        # Cost figures are CNY; the panel divides by this rate to show USD.
-        "usd_cny": wb_pricing.usd_cny(),
-        "summary": {"window": window_summary, "all_time": all_summary},
-        "accounts": accts_list,
-        "models": models_list,
-        # Same rows, folded by the API key that called the gateway instead of
-        # by the upstream account that served the call. One key can be served
-        # by several accounts and one account can serve several keys, so this
-        # is a second view of the same spend, not a breakdown of it.
-        "keys": keys_list,
-    }
+def _compute_usage_analytics_uncached(realm=None, since=None, until=None, stats=None):
+    stats, stats_owned = _stats_scan(stats)
+    try:
+        """Detailed analytics for Token, Cache, and Reasoning metrics page."""
+        # 与 /usage 快照同一条规矩：一次扫描里总开关只问一次，值传进折叠与指纹。
+        pricing_on = stats["pricing_on"]
+        all_maps, offset = _analytics_all_time(realm, pricing_on)
+        if since is None and until is None:
+            # An open window covers every row, so the windowed half is the
+            # all-time fold over again; the merge copies the two apart.
+            win_maps = all_maps
+        else:
+            # The all-time half is not re-folded: the windowed half comes from
+            # the day buckets that fold advanced (or, failing that, from a pass
+            # that stops where that fold stopped), so one page never mixes two
+            # reads.
+            win_maps = _analytics_window(realm, since, until, offset, pricing_on)
+        parts = _merge_analytics_halves(all_maps, win_maps)
+        acct_map = parts["accts"]
+        model_map = parts["models"]
+        key_map = parts["keys"]
+        _enrich_accounts_from_pool(acct_map, realm=realm)
+        all_summary = parts["summary"]
+        window_summary = parts["window_summary"]
+        _finalize_analytics_stat(all_summary)
+        _finalize_analytics_stat(window_summary)
+        for a in acct_map.values():
+            _finalize_analytics_stat(a["window"])
+            _finalize_analytics_stat(a["all_time"])
+        for m in model_map.values():
+            _finalize_analytics_stat(m["window"])
+            _finalize_analytics_stat(m["all_time"])
+        accts_list = sorted(acct_map.values(), key=lambda a: (-a["window"]["total_tokens"], -a["all_time"]["total_tokens"]))
+        models_list = sorted(model_map.values(), key=lambda m: (-m["window"]["total_tokens"], -m["all_time"]["total_tokens"]))
+        keys_list = _build_key_rows(key_map, realm=realm)
+        return {
+            # The resolved window travels with the payload so the page can label
+            # its first column from what the server actually applied, not from
+            # what the panel hoped it sent.
+            "window": {"since": since, "until": until},
+            "realm": realm or "all",
+            # Cost figures are CNY; the panel divides by this rate to show USD.
+            "usd_cny": wb_pricing.usd_cny(),
+            "summary": {"window": window_summary, "all_time": all_summary},
+            "accounts": accts_list,
+            "models": models_list,
+            # Same rows, folded by the API key that called the gateway instead of
+            # by the upstream account that served the call. One key can be served
+            # by several accounts and one account can serve several keys, so this
+            # is a second view of the same spend, not a breakdown of it.
+            "keys": keys_list,
+        }
+    finally:
+        if stats_owned:
+            del _usage_scan_local.stats
 
 
 USAGE_BOARD = None
@@ -11124,7 +11229,8 @@ def _archive_rollup_context(plain):
     return [_ARCHIVE_ROLLUP_VERSION, archive, _realm_inputs_key(realm),
             [os.environ.get("TZ"), list(time.tzname), time.timezone, time.altzone],
             [_usage_day_buckets_enabled(), _usage_day_keep_days(),
-             _usage_hour_keep_days(), _usage_hour_keep_hours()]]
+             _usage_hour_keep_days(), _usage_hour_keep_hours()],
+            _pricing_stats_key(_pricing_inputs())]
 
 
 def _archive_rollup_states(pricing):
@@ -11309,7 +11415,9 @@ def _apply_archive_rollup(readers, segment, chunks):
             state = states.get(None)
             if state is None or state["offset"] != start or state["realm"] != realm:
                 continue
-            if name != "series" and not _pricing_used_unchanged(state["pricing"], pricing):
+            if name != "series" and (
+                    state.get("stats_key") != _pricing_stats_key(pricing)
+                    or not _pricing_used_unchanged(state["pricing"], pricing)):
                 continue
             _merge_archive_rollup(name, state, chunk, pricing)
             state.update(offset=end, tail=tail)
@@ -11402,12 +11510,13 @@ def _maintain_usage_archive(stop):
                 break
 
 
-def _board_series(lo, hi, step):
+def _board_series(lo, hi, step, realm=None):
     """Reuse full days, with exact row scans for the two edges."""
+    state_realm = None if not realm or realm == "all" else realm
     parts = None
     if step in (3600, 86400):
         with _series_state_lock:
-            state = _series_state.get(None)
+            state = _series_state.get(state_realm)
             if state:
                 parts = _usage_day_window_parts(state, lo, hi)
             if parts:
@@ -11423,33 +11532,34 @@ def _board_series(lo, hi, step):
                 else:
                     parts = None
     if parts is None:
-        out = _usage_timeseries_uncached(None, lo, hi, step)
+        out = _usage_timeseries_uncached(state_realm, lo, hi, step)
         out.pop("credits", None)
         return out
     for start, end in edges:
-        edge = _usage_timeseries_scan(None, start, end, step)
+        edge = _usage_timeseries_scan(state_realm, start, end, step)
         entries.extend(edge["series"])
     if (len({item["at"] for item in entries}) != len(entries)
             or any((item["at"] - origin) % step for item in entries)):
-        out = _usage_timeseries_scan(None, lo, hi, step)
+        out = _usage_timeseries_scan(state_realm, lo, hi, step)
         out.pop("credits", None)
         return out
     return {"series": sorted(entries, key=lambda item: item["at"]),
             "since": lo, "until": hi, "bucket_seconds": step}
 
 
-def _board_heat(now):
+def _board_heat(now, realm=None):
+    state_realm = None if not realm or realm == "all" else realm
     lo, hi = _local_midnight(now, 372), _local_midnight(now, -1)
     with _series_state_lock:
-        state = _series_state.get(None)
+        state = _series_state.get(state_realm)
         if state and _days_cover(state, _local_day_key(lo)):
             return {"series": [{"at": day["at"], "requests": day["requests"],
                                 "total_tokens": day["total_tokens"]}
                                for day in state["days"].values() if lo <= day["at"] < hi]}
-    return _board_series(lo, math.nextafter(hi, -math.inf), 86400)
+    return _board_series(lo, math.nextafter(hi, -math.inf), 86400, realm)
 
 
-def _board_previous(period, start, now, step):
+def _board_previous(period, start, now, step, realm=None):
     if period in ("today", "week", "month", "d3", "d30"):
         if period == "month":
             prev_start = _local_midnight(start - 1)
@@ -11459,7 +11569,7 @@ def _board_previous(period, start, now, step):
         else:
             prev_start = start - (now - start)
         prev_end = min(start, prev_start + (now - start))
-        rows = _board_series(prev_start, prev_end, step)["series"]
+        rows = _board_series(prev_start, prev_end, step, realm)["series"]
         fields = {"tok": "total_tokens", "req": "requests", "cred": "credit",
                   "prompt": "prompt_tokens", "cached": "cached_tokens"}
         result = {name: sum(row.get(field, 0) for row in rows)
@@ -11470,8 +11580,11 @@ def _board_previous(period, start, now, step):
 
 
 def _build_usage_board(key, matrix, stop, progress):
-    period, since, until = key
-    _warm_usage_board(stop, progress)
+    period, since, until, realm = key[:4]
+    expected_stats_key = key[4] if len(key) > 4 else None
+    # 具体出口的 board 只需要该出口的折叠：先预热全出口会白扫一遍日志。
+    if realm == "all":
+        _warm_usage_board(stop, progress)
     if stop.is_set():
         return None, None
     now = time.time()
@@ -11482,22 +11595,28 @@ def _build_usage_board(key, matrix, stop, progress):
     step = 60 if span <= 6 * 3600 else 3600 if span <= 14 * 86400 else 86400
     _usage_scan_local.board_window = True
     try:
-        analytics = _compute_usage_analytics_uncached(since=lo, until=hi)
+        analytics = _compute_usage_analytics_uncached(
+            realm=None if realm == "all" else realm, since=lo, until=hi)
     finally:
         del _usage_scan_local.board_window
+    if expected_stats_key and _pricing_stats_key(_pricing_inputs()) != expected_stats_key:
+        raise RuntimeError("usage statistics settings changed; rebuild on the new key")
     core = {
         "analytics": analytics,
-        "series": _board_series(slo, shi, step),
+        "series": _board_series(slo, shi, step, realm),
     }
     if not matrix:
         return core, None
-    return core, {"perf": perf_stats(realm="all"), "heat": _board_heat(now),
-                  "previous": _board_previous(period, slo, now, step)}
+    if expected_stats_key and _pricing_stats_key(_pricing_inputs()) != expected_stats_key:
+        raise RuntimeError("usage statistics settings changed; rebuild on the new key")
+    return core, {"perf": perf_stats(realm=realm), "heat": _board_heat(now, realm),
+                  "previous": _board_previous(period, slo, now, step, realm)}
 
 
 def _preview_usage_today(key, stop):
     if key[0] != "today":
         return None
+    preview_realm = None if len(key) <= 3 or not key[3] or key[3] == "all" else key[3]
     now = time.time()
     lo = _local_midnight(now)
     summary = _new_analytics_stat()
@@ -11507,6 +11626,8 @@ def _preview_usage_today(key, stop):
     def fold(row):
         if stop.is_set():
             raise InterruptedError("usage preview stopped")
+        if preview_realm and not row_matches_realm(row, preview_realm):
+            return
         at = row.get("at") or 0
         outcome = row_outcome(row)
         if lo <= at <= now and outcome != "client_aborted":
@@ -11661,6 +11782,7 @@ _usage_cache_legacy_data = _USAGE_CACHE_LEGACY_UNREAD
 # 类的推进带着白写一遍。v4 起写盘也按类分开：只重写「有推进的那一类」。
 _usage_cache_progress = {}
 _usage_cache_checkpointed = {}
+_usage_cache_stats_written = {}
 _usage_cache_last_attempt = time.time()
 
 # 补写（retry）状态：某一类这次被跳过（状态锁被占 / 状态不可序列化）时不能
@@ -12634,6 +12756,10 @@ def _usage_cache_adopt_snapshot(r, state, log_key, pricing, realm):
     position = _usage_cache_position_ok(entry, log_key)
     if position is None:
         return False
+    if entry.get("stats_key") != _pricing_stats_key(pricing):
+        with _usage_cache_lock:
+            _usage_cache_stats_written[("snapshot", r)] = entry.get("stats_key") or ""
+        return False
     if not _usage_cache_fingerprints_ok(
             entry, _pricing_used_unchanged(entry.get("pricing"), pricing),
             _realm_inputs_key(realm)):
@@ -12731,6 +12857,10 @@ def _usage_cache_adopt_analytics(realm, state, log_key, pricing, realm_inputs):
         return False
     position = _usage_cache_position_ok(entry, log_key)
     if position is None:
+        return False
+    if entry.get("stats_key") != _pricing_stats_key(pricing):
+        with _usage_cache_lock:
+            _usage_cache_stats_written[("analytics", realm)] = entry.get("stats_key") or ""
         return False
     if not _usage_cache_fingerprints_ok(
             entry, _pricing_used_unchanged(entry.get("pricing"), pricing),
@@ -12887,6 +13017,7 @@ def _usage_cache_snapshot_entry(realm, state):
             "key": list(state["key"] or (0, 0, 0)), "tail": tail.hex(),
             # 记录的深拷贝在锁内做，序列化在锁外做（同下面几份深拷贝）。
             "pricing": _copy_pricing_record(record), "realm_inputs": realm_key,
+            "stats_key": state.get("stats_key"),
             # 深拷贝在锁内做，序列化在锁外做（见 _usage_cache_collect）。
             "snap": _copy_usage_snapshot(state["snap"]),
             # 按日分桶的窗口半：与 all-time 半同一次扫描折出来的，位置也
@@ -12974,6 +13105,7 @@ def _usage_cache_analytics_entry(realm, state):
     return {"realm": realm, "offset": offset,
             "key": list(state["key"] or (0, 0, 0)), "tail": tail.hex(),
             "pricing": _copy_pricing_record(record), "realm_inputs": realm_key,
+            "stats_key": state.get("stats_key"),
             "maps": _copy_analytics_all_time(state["maps"]),
             "days": _usage_cache_days_copy(state.get("days"),
                                            _copy_analytics_window_maps),
@@ -13172,6 +13304,24 @@ def _usage_cache_write_kind(kind, entries):
         raise
 
 
+def _usage_cache_signature_pending(kind):
+    """同 offset 下统计口径是否已变化；首次没有旧签名时不强制写盘。"""
+    if kind not in ("snapshot", "analytics"):
+        return False
+    states, lock = ((_usage_snap_state, _usage_snap_state_lock)
+                    if kind == "snapshot" else (_analytics_state, _analytics_state_lock))
+    with _lock_if_free(lock) as held:
+        if not held:
+            return False
+        with _usage_cache_lock:
+            for realm, state in states.items():
+                signature = state.get("stats_key")
+                if (signature and (kind, realm) in _usage_cache_stats_written
+                        and _usage_cache_stats_written[(kind, realm)] != signature):
+                    return True
+    return False
+
+
 def _usage_cache_maybe_save(kind, offset):
     """一次折叠成功后，按节流阈值决定要不要把「有推进的类」落盘。
 
@@ -13192,6 +13342,7 @@ def _usage_cache_maybe_save(kind, offset):
     if not _usage_cache_enabled():
         return False
     wrote = False
+    signature_pending = _usage_cache_signature_pending(kind)
     try:
         # 串行化整段写盘：两个请求线程可能同时判定「该写」。临时文件名虽然已
         # 按 pid 区分（见 _usage_cache_write_kind），但同进程的两个写者仍会撞
@@ -13214,6 +13365,8 @@ def _usage_cache_maybe_save(kind, offset):
                 advanced = [k for k in _usage_cache_progress
                             if _usage_cache_progress.get(k, 0)
                             > _usage_cache_checkpointed.get(k, 0)]
+                if signature_pending and kind not in due_kinds:
+                    due_kinds.append(kind)
                 if not due_kinds and (not advanced
                                       or (now - _usage_cache_last_attempt)
                                       < min_seconds):
@@ -13248,6 +13401,13 @@ def _usage_cache_maybe_save(kind, offset):
                     _usage_cache_note_skip(
                         advanced_kind, why=type(exc).__name__ + ": " + str(exc))
                     continue
+                if advanced_kind in ("snapshot", "analytics"):
+                    with _usage_cache_lock:
+                        for entry in entries:
+                            signature = entry.get("stats_key")
+                            if signature:
+                                _usage_cache_stats_written[
+                                    (advanced_kind, entry.get("realm"))] = signature
                 _usage_cache_clear_retry(advanced_kind)
                 wrote = True
                 with _usage_cache_lock:
@@ -13360,6 +13520,8 @@ def runtime_settings_view():
         "model_aliases_enabled": wb_settings.model_aliases_enabled(ACCOUNTS_DIR),
         "unified_models": wb_settings.unified_models(ACCOUNTS_DIR),
         "unified_models_enabled": wb_settings.unified_models_enabled(ACCOUNTS_DIR),
+        "codearts_pricing_estimate": wb_settings.codearts_pricing_estimate_enabled(ACCOUNTS_DIR),
+        "stats_model_aliases": wb_settings.stats_model_aliases(ACCOUNTS_DIR),
         # 客户端直连用的两张表：claude-* 前缀映射、推理档位别名。返回生效值
         # （环境变量与内置默认已合并），面板只需展示与覆盖。
         "claude_aliases": wb_settings.effective_claude_aliases(ACCOUNTS_DIR),
@@ -13408,6 +13570,7 @@ def runtime_settings_view():
         "daily_chat_web_fallback_activity":
             wb_settings.daily_chat_web_fallback_activity(ACCOUNTS_DIR),
         "local_web_tools": wb_settings.local_web_tools(ACCOUNTS_DIR),
+        "image_format_policy": wb_settings.image_format_policy(ACCOUNTS_DIR),
         "web_gateway": wb_settings.web_gateway(ACCOUNTS_DIR),
         "remaining_priority_enabled":
             wb_settings.remaining_priority_enabled(ACCOUNTS_DIR),
@@ -13425,6 +13588,10 @@ def runtime_settings_view():
             all_restriction_holds(),
         "realm_fallback_enabled":
             wb_settings.realm_fallback_enabled(ACCOUNTS_DIR),
+        "realm_fallback_chain": wb_settings.realm_fallback_chain(ACCOUNTS_DIR),
+        "realm_fallback_key_realm": (
+            "preference" if wb_settings.realm_fallback_key_is_preference(ACCOUNTS_DIR)
+            else "pin"),
         "account_max_concurrent":
             wb_settings.account_max_concurrent(ACCOUNTS_DIR),
         "account_max_concurrent_max":
@@ -13485,7 +13652,8 @@ def runtime_settings_view():
         "accounts_dir": ACCOUNTS_DIR,
         "usage_dir": USAGE_DIR,
         "settings_file": wb_settings.settings_path(ACCOUNTS_DIR),
-"version": "2.3.7",
+        "settings_parse_error": wb_settings.settings_load_error(ACCOUNTS_DIR),
+"version": "2.4.5",
     }
 def current_account():
     """Account used for display purposes (health / usage summaries)."""
@@ -14162,16 +14330,26 @@ VIRTUAL_ALIAS_MODELS = {
     "balanced-model",
     "primary-model",
     "deep-model",
+    # 国内出口的「快速回答」预设：和 fast/balanced 一样是入口别名，
+    # 不是客户端可以 pin 的模型。
+    "quick-answer",
     # The domestic exit's auto-router entry: the picker shows it, but it is
     # not a model a client can pin, so it stays out of the advertised list.
     "auto",
 }
-NON_CHAT_MODELS = {"lite"} | VIRTUAL_ALIAS_MODELS
-NON_CHAT_PREFIXES = ("codewise-", "completion-")
+# "wb-lite" 是同一个 helper 的对外名字；上游对它同样回 11102。
+NON_CHAT_MODELS = {"lite", "wb-lite"} | VIRTUAL_ALIAS_MODELS
+# default-1.1 / default-1.2：老版本桌面端的内置默认预设，不是可 pin 的模型。
+NON_CHAT_PREFIXES = ("codewise-", "completion-", "default-")
 # 纯媒体生成模型：上游目录里它们不带 credits、没有对话规格，只有生成参数
 # （如 kling-video-v3 的 videoGeneration）。名字上无法用前后缀区分，只能列名。
 NON_CHAT_SUFFIXES = ("-image-alpha", "-image-alpha-edit", "-taco-completion")
 NON_CHAT_IDS = {"hy-image-3.5", "kling-video-v3"}
+# 目录里没有固定命名规律、只能靠 tags 认出来的生成型模型（如 minimax-video-h3）。
+# 它们没有对话规格，进 /v1/models 只会让客户端拿去做对话然后失败；媒体清单
+# 走 /v1/media/models（见 wb_media）。
+MEDIA_TAGS = {"text-to-image", "image-to-image", "text-to-video",
+              "image-to-video", "text-to-speech", "speech-to-text"}
 def is_chat_model(mid):
     if not mid:
         return False
@@ -14268,7 +14446,7 @@ def merge_catalog(primary, realm=None, extras=False, source=None):
             # propagate immediately without code releases. Keep the #774 guard
             # for stale local cache / legacy files (and direct callers that
             # omit source).
-            if (source != "remote"
+            if (source not in ("remote", "archive")
                     and credits_is_free(live.get("credits"))
                     and base.get("credits")
                     and not credits_is_free(base.get("credits"))):
@@ -14297,12 +14475,11 @@ def merge_catalog(primary, realm=None, extras=False, source=None):
         # not enough: it also carries legacy entries the picker may not show.
         for mid, _meta in primary or []:
             if mid in merged and mid not in seen:
-                item = merged[mid]
-                # 无倍率模型隐藏：未配置有效 credits（内置表无、远程 meta 也无）不进入对外目录
-                if not item.get("credits"):
-                    continue
+                # 无倍率也照列：上游模型表里没写 credits 的模型（hunyuan-chat、
+                # deepseek-v3-0324 等）同样可被客户端 pin，隐藏它们只会让清单
+                # 比上游目录少一截。倍率未知时面板显示「-」，不阻止调用。
                 seen.add(mid)
-                out.append((mid, item))
+                out.append((mid, merged[mid]))
     return out
 _catalog_lock = threading.Lock()
 
@@ -14389,7 +14566,7 @@ def fetch_models(realm=None):
             if c["data"] and time.time() - c["at"] < 300:
                 return c["data"]
         live, extras, source = curated_live_sources(r)
-        if not live and r in ("intl", "all"):
+        if not live and r in ("intl", "all") and _catalog_remote_enabled():
             # The narrow endpoint is not the desktop catalogue, so it keeps the
             # old whitelist behaviour: only names the order table knows.
             live = [(m, {}) for m in fetch_endpoint_models()]
@@ -14500,8 +14677,13 @@ def resolve_unified_model_in_payload(payload, realm):
     if "model" not in payload:
         return payload
     try:
-        payload["model"] = wb_settings.resolve_unified_model(
-            payload.get("model"), realm, ACCOUNTS_DIR)
+        original = payload.get("model")
+        resolved, translated = wb_settings.resolve_exit_model(
+            original, realm, ACCOUNTS_DIR)
+        payload["model"] = resolved
+        if translated:
+            log("model      : %r is not served by %s; using %r from the unified table"
+                % (original, realm, resolved), tag="catalog")
     except Exception:
         pass
     return payload
@@ -14699,6 +14881,9 @@ def remote_config_headers(account, realm, ua=None):
         "Authorization": "Bearer " + account.access_token,
         "X-User-Id": account.uid,
     }
+    if wb_identity.normalize_product(
+            getattr(account, "product", wb_identity.PRODUCT_DESKTOP)) == wb_identity.PRODUCT_DESKTOP:
+        headers.update(wb_identity.desktop_client_headers(realm))
     # 静态 API Key 必须额外带 X-API-Key：只发 Authorization 时上游下发 54 条
     # 而不是 56 条，且 HTTP 仍是 200、没有任何提示（实测）。少的四条正是
     # glm-5.2-aicc / glm-5.3-flashx / kimi-k3-2 / minimax-m3-pay。
@@ -14749,9 +14934,11 @@ def parse_remote_catalog(payload):
     The picker's list rides in agents[].models as bare ids - under "data" in
     the endpoint's answer, at the top level in the desktop cache file. The
     per-model metadata (credits, limits, copy) lives in a separate models
-    array. An unusable credential answers HTTP 200 with an *empty* list, so
-    an empty catalogue is reported as None and the caller falls back instead
-    of publishing "this exit has no models".
+    array; every id in that table is part of the exit's catalogue too, so the
+    ids are the union of both (picker order first). An unusable credential
+    answers HTTP 200 with an *empty* list, so an empty catalogue is reported as
+    None and the caller falls back instead of publishing "this exit has no
+    models".
     """
     if not isinstance(payload, dict):
         return None
@@ -14784,6 +14971,17 @@ def parse_remote_catalog(payload):
                 walk(value)
 
     walk(payload)
+    # agents[].models is only the subset the desktop picker menu offers; the
+    # same document carries the exit's whole model table (credits, limits,
+    # copy). A client that pins a model by id can use every chat entry in that
+    # table, so append the ones the picker omits - in table order, after the
+    # picker's own order. Curation (curate_remote_catalog) still drops the
+    # non-chat, media and virtual-alias entries, so this only widens the list
+    # to real models.
+    for mid in meta:
+        if mid not in seen:
+            seen.add(mid)
+            ids.append(mid)
     return ids, meta
 
 
@@ -14839,6 +15037,12 @@ def curate_remote_catalog(realm, ids, meta=None):
     out = []
     for mid in ids:
         if not is_chat_model(mid):
+            continue
+        item = (meta or {}).get(mid) or {}
+        tags = item.get("tags") if isinstance(item, dict) else None
+        if isinstance(tags, list) and any(
+                str(tag).strip().lower() in MEDIA_TAGS for tag in tags):
+            # 生成型模型（图/视频/TTS）没有对话规格，只走 /v1/media/models。
             continue
         base = variant_base(mid)
         if base and base in listed:
@@ -15003,6 +15207,8 @@ def catalog_daily_pass(now=None):
     同样的 realm 隔离），失败保留旧数据。没有可用账号的 realm 静默跳过——
     不是错误，等有账号了下一轮再看，也不留日志噪声。
     """
+    if not _catalog_remote_enabled():
+        return []
     done = []
     for realm in catalog_daily_due(now):
         if POOL is None or representative_account(
@@ -15059,6 +15265,19 @@ def persist_remote_catalog(realm, payload):
         log("catalog cache: %s persist failed (%s)" % (realm, exc))
 
 
+def _ingest_catalog_payload(realm, payload):
+    """Ingest tiers/raw/live-id state from a parsed /v3/config payload."""
+    wb_tiers.ingest(realm, payload)
+    _catalog_raw[realm] = payload
+    parsed = parse_remote_catalog(payload)
+    if realm == "intl" and parsed and parsed[0]:
+        global _intl_live_model_ids
+        _intl_live_model_ids = frozenset(
+            str(m or "").strip().lower() for m in parsed[0] if str(m or "").strip()
+        )
+    return parsed
+
+
 def read_cached_remote_catalog(realm):
     """(ids, meta) from the desktop cache file, parsed like the remote."""
     if realm == "all":
@@ -15077,8 +15296,39 @@ def read_cached_remote_catalog(realm):
             payload = json.load(fh)
     except Exception:
         return None
-    wb_tiers.ingest(realm, payload)
-    return parse_remote_catalog(payload)
+    return _ingest_catalog_payload(realm, payload)
+
+
+def _catalog_remote_enabled():
+    """WB_PROXY_CATALOG_REMOTE gate: off/0/false/no disables every automatic
+    upstream catalog fetch (request-triggered, startup warmup, daily loop,
+    endpoint fallback). Manual panel refresh is NOT gated."""
+    return os.environ.get("WB_PROXY_CATALOG_REMOTE", "").strip().lower() not in (
+        "0", "false", "no", "off")
+
+
+def read_archived_remote_catalog(realm):
+    """(ids, meta) from the gateway's own persisted copy of the last
+    successful /v3/config response (see persist_remote_catalog). Used only
+    when the remote gate is off, so the deployment keeps serving the last
+    real remote catalogue without new upstream calls."""
+    if realm == "all":
+        first = read_archived_remote_catalog("intl")
+        second = read_archived_remote_catalog("cn")
+        if not first:
+            return second
+        if not second:
+            return first
+        ids = list(first[0]) + [m for m in second[0] if m not in set(first[0])]
+        meta = dict(second[1])
+        meta.update(first[1])
+        return ids, meta
+    try:
+        with open(catalog_cache_path(realm), encoding="utf-8") as fh:
+            payload = json.load(fh)
+    except Exception:
+        return None
+    return _ingest_catalog_payload(realm, payload)
 
 
 def curated_live_sources(realm):
@@ -15094,10 +15344,18 @@ def curated_live_sources(realm):
     配置文件」分开说；None = 哪里都没拿到。
     """
     remote = None
-    try:
-        remote = fetch_remote_product_config(realm)
-    except Exception as exc:
-        log("remote catalog: %s failed (%s)" % (realm, exc))
+    if _catalog_remote_enabled():
+        try:
+            remote = fetch_remote_product_config(realm)
+        except Exception as exc:
+            log("remote catalog: %s failed (%s)" % (realm, exc))
+    else:
+        archived = read_archived_remote_catalog(realm)
+        if archived:
+            ids, meta = archived
+            return ([(mid, meta.get(mid) or {})
+                    for mid in curate_remote_catalog(realm, ids, meta)],
+                    True, "archive")
     if remote:
         ids, meta = remote
         return ([(mid, meta.get(mid) or {})
@@ -15365,10 +15623,10 @@ SANITIZE_IDENTITY_REPLACEMENT = "You are a helpful AI assistant."
 #
 # 只锚定这一句：句子之外的同名品牌、路径、包名都不受影响。
 SANITIZE_DSH_GUI_RE = re.compile(
-    r"(?i)(You are interacting with the user through the "
-    r"DeepSeek[ \t]+Harness[ \t]+Web[ \t]+GUI)"
+    r"(?i)(You are interacting with the user through the )"
+    r"DeepSeek[ \t]+Harness([ \t]+Web[ \t]+GUI)"
     r" whose URL the runtime context names\.")
-SANITIZE_DSH_GUI_REPLACEMENT = r"\1 whose URL is named in the runtime context."
+SANITIZE_DSH_GUI_REPLACEMENT = r"\1DeepSeek\2 whose URL is named in the runtime context."
 SANITIZE_DSH_GUI_LOWER = "whose url the runtime context names"
 # 文件引用段（#683）：官方插件 @deepseek-ai/dsh-file-reference 注入的
 # FILE_REFERENCE_PROMPT 整段命中同一套「A 句 + B 句连续出现」判据，
@@ -15412,9 +15670,10 @@ SANITIZE_BARE_HDR_LOWER = SANITIZE_BILLING_HDR_NAMES[0]
 SANITIZE_BILLING_LOWER = tuple(name.lower() for name in SANITIZE_BILLING_HDR_NAMES)
 SANITIZE_OMO_JUNIOR_LOWER = SANITIZE_OMO_JUNIOR_RE.pattern.lower()
 SANITIZE_IDENTITY_LOWER = SANITIZE_IDENTITY_VERBS
-def has_fingerprint(text, identity=True, billing=True):
+def has_fingerprint(text, identity=True, billing=True, brand=None):
     if not isinstance(text, str) or not text:
         return False
+    brand = identity if brand is None else bool(brand)
     # 三个特例字符几乎从不出现：先做三次 C 速度探测，命中才走归一化副本，
     # 常规文本只付一次 lower()。
     if "\u0130" in text or "\u0131" in text or "\u017f" in text:
@@ -15440,8 +15699,8 @@ def has_fingerprint(text, identity=True, billing=True):
     if (SANITIZE_TRAECODE_LOWER in low
             and SANITIZE_TRAECODE_RE.search(text) is not None):
         return True
-    # 品牌词缩减：`harness` 是廉价前置筛，真命中交给正则。
-    if (SANITIZE_BRAND_LOWER in low
+    # 品牌词缩减：仅在身份提示词作用域（system/developer）或显式开启时启用。
+    if (brand and SANITIZE_BRAND_LOWER in low
             and SANITIZE_BRAND_RE.search(text) is not None):
         return True
     # GUI 描述段：先做一次字面量探测，命中才走正则。
@@ -15556,7 +15815,7 @@ def sanitize_billing_metadata_prefix(text):
     return "".join(lines[end:]).strip()
 
 
-def sanitize_message_text(text, identity=True, billing=False):
+def sanitize_message_text(text, identity=True, billing=False, brand=None):
     """Sanitize one message text without applying legacy broad header cleanup.
 
     The unscoped ``sanitize_text`` entry point remains available for existing
@@ -15564,16 +15823,17 @@ def sanitize_message_text(text, identity=True, billing=False):
     metadata can only be removed in system/developer messages and only from a
     fully recognisable leading block.
     """
-    cleaned = sanitize_text(text, identity=identity, billing=False)
+    cleaned = sanitize_text(text, identity=identity, billing=False, brand=brand)
     if billing:
         cleaned = sanitize_billing_metadata_prefix(cleaned)
     return cleaned
 
 
-def sanitize_text(text, identity=True, billing=True):
+def sanitize_text(text, identity=True, billing=True, brand=None):
     if not isinstance(text, str) or not text:
         return text
-    if not has_fingerprint(text, identity=identity, billing=billing):
+    brand = identity if brand is None else bool(brand)
+    if not has_fingerprint(text, identity=identity, billing=billing, brand=brand):
         return text
     # Keep the rewrite deliberately narrow: do not globally remove
     # "OhMyOpenCode" or "Sisyphus-Junior", because either token alone is
@@ -15589,11 +15849,11 @@ def sanitize_text(text, identity=True, billing=True):
         # Trae（TraeCode）自述句：只删 "in TraeCode" 这段渠道指纹。
         text = SANITIZE_TRAECODE_RE.sub(SANITIZE_TRAECODE_REPLACEMENT, text)
         text = SANITIZE_IDENTITY_RE.sub(SANITIZE_IDENTITY_REPLACEMENT, text)
-        # GUI 描述段单独一条规则：锚定整句，只调整句尾语序。
+        # GUI 描述段单独一条规则：锚定整句并同步缩减句中品牌词。
         text = SANITIZE_DSH_GUI_RE.sub(SANITIZE_DSH_GUI_REPLACEMENT, text)
         # 文件引用段：只补一个词，打断整段连续匹配。
         text = SANITIZE_DSH_FILEREF_RE.sub(SANITIZE_DSH_FILEREF_REPLACEMENT, text)
-        # 品牌词缩减放在最后：GUI 规则还认全名，先让它匹配原文。
+    if brand:
         text = SANITIZE_BRAND_RE.sub(SANITIZE_BRAND_REPLACEMENT, text)
     for old, new in SANITIZE_REWRITES:
         text = text.replace(old, new)
@@ -15614,16 +15874,17 @@ def sanitize_text(text, identity=True, billing=True):
     return text.strip()
 
 
-def sanitize_content(content, identity=True, billing=False):
+def sanitize_content(content, identity=True, billing=False, brand=None):
     if isinstance(content, str):
-        return sanitize_message_text(content, identity=identity, billing=billing)
+        return sanitize_message_text(
+            content, identity=identity, billing=billing, brand=brand)
     if isinstance(content, list):
         out = []
         for part in content:
             if isinstance(part, dict) and part.get("type") == "text" and "text" in part:
                 p = dict(part)
                 p["text"] = sanitize_message_text(
-                    p["text"], identity=identity, billing=billing)
+                    p["text"], identity=identity, billing=billing, brand=brand)
                 if billing and not p["text"]:
                     continue
                 out.append(p)
@@ -15655,7 +15916,7 @@ def sanitize_tools(tools):
             desc = fn.get("description")
             if isinstance(desc, str):
                 fn["description"] = sanitize_text(
-                    desc, identity=True, billing=False)
+                    desc, identity=True, billing=False, brand=False)
             item["function"] = fn
         out.append(item)
     return out
@@ -15707,13 +15968,16 @@ def sanitize_messages(messages):
             # assistant 历史里的身份句同样是已确认的指纹（#574：同一句放在
             # assistant 里 400/400/400，放在 user 里 200/200/200）。user / tool
             # 仍是用户数据，不改写。
+            is_system = item.get("role") in ("system", "developer")
             identity = item.get("role") in ("system", "developer", "assistant")
-            billing = item.get("role") in ("system", "developer")
+            billing = is_system
+            brand = is_system
             if "content" in item and not preserve_tool_result:
                 before = item.get("content")
                 item["content"] = sanitize_content(item["content"],
                                                    identity=identity,
-                                                   billing=billing)
+                                                   billing=billing,
+                                                   brand=brand)
                 # 整条 system 文本或文本块数组可能只有计费归因头；清洗后为空
                 # 就直接丢掉，避免把空 system 消息发给上游（空文本段会 400 /
                 # 11151）。图片等非文本块不参与这个判定。
@@ -17159,6 +17423,11 @@ def chat_usage_chunk(model, usage, chunk_id="chatcmpl-wb"):
     validate the chunk contract, gateways that bill from the stream) ignore a
     usage block riding on a choice-bearing chunk, so the block is hoisted out
     of the upstream frame and re-emitted here in that shape.
+
+    The spec allows ``choices: []`` there, but not every strict client accepts
+    it: Google Antigravity aborts the whole turn with "no choices in chunk".
+    A choice with an empty delta carries the same information and is accepted
+    by both kinds of parser — the usage block still rides along unmodified.
     """
     normalize_usage_cache_aliases(usage)
     return json.dumps({
@@ -17166,7 +17435,7 @@ def chat_usage_chunk(model, usage, chunk_id="chatcmpl-wb"):
         "object": "chat.completion.chunk",
         "created": int(time.time()),
         "model": model,
-        "choices": [],
+        "choices": [{"index": 0, "delta": {}, "finish_reason": None}],
         "usage": usage,
     }, ensure_ascii=False)
 
@@ -17709,6 +17978,11 @@ def build_upstream_body(payload):
     body["stream"] = True
     if "stream_options" not in body:
         body["stream_options"] = {"include_usage": True}
+    try:
+        wb_image_format.normalize_payload(
+            {"messages": body.get("messages") or []}, ACCOUNTS_DIR)
+    except wb_image_format.ImageConversionError as exc:
+        raise ValueError(str(exc))
     return body
 
 
@@ -18017,10 +18291,11 @@ class RateLimited(Exception):
     pool: the credential is fine, only the model is cooling down for a while."""
 
     def __init__(self, http_error=None, detail="", wait=60, message="",
-                 reset_at=None):
+                 reset_at=None, error_code=None):
         self.http_error = http_error
         self.detail = detail or ""
         self.wait = max(1, int(wait or 60))
+        self.error_code = error_code
         # 绝对重置时刻（epoch 秒）。wait 是「现在起还要等多久」，reset_at 是
         # 「什么时候恢复」——同一个窗口的两种说法，但只有后者在客户端排队、
         # 重试、或者把任务转给别的进程之后仍然成立。上游只在 6004 里给这个
@@ -18055,7 +18330,8 @@ def gateway_hint(status, message):
     if status == 413 and "payload too large" in lower:
         return ("single request body exceeds the gateway cap; reduce the request or "
                 "increase the limit in panel settings (or WB_MAX_PAYLOAD_BYTES before startup)")
-    if status == 503 and "concurrent chat limit" in lower:
+    if (status in (429, 503) and "concurrent chat limit" in lower) or (
+            status == 429 and ("pool_busy" in lower or "already serving" in lower)):
         return "gateway is busy at its concurrency limit; retry shortly"
     if ("11133" in lower or "model_param_invalid" in lower
             or "invalid request parameters" in lower):
@@ -19755,6 +20031,7 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
                         waited += 0.05
                         got = account_slot_acquire(account)
                     if not got:
+                        busy.add(account.uid)
                         account = None
             elif refresh_uid is not None:
                 account = pool_account(refresh_uid)
@@ -19769,6 +20046,7 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
                         waited += 0.05
                         got = account_slot_acquire(account)
                     if not got:
+                        busy.add(account.uid)
                         account = None
             else:
                 account = pick_account()
@@ -19905,8 +20183,16 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
                         detail = ""
                     reset_at = parse_rate_limit_reset(detail)
                     if rate_limit_is_credit_exhausted(detail):
-                        account.note_balance_cooled(
+                        until = account.note_balance_cooled(
                             "HTTP 429 (credits exhausted)", detail=detail)
+                        if model and account.model_is_free(model):
+                            # Some catalogue-free (x0.00) models still require remain > 0
+                            # upstream and return 14018 on a 0-credit account. Park this
+                            # model until the same 04:00 wall so it stops retrying 14018
+                            # while truly zero-balance models (e.g. hy4flash-free) keep working.
+                            account.note_error(
+                                "HTTP 429 (credits exhausted)",
+                                model=model, until=until, detail=detail)
                         log("account %s credits exhausted (429/14018), parked until 04:00"
                             % account.uid[:8])
                         if session_key and POOL:
@@ -20386,8 +20672,8 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
         reason = ("every usable account is already serving %d concurrent "
                   "request(s) (account_max_concurrent=%d); retry shortly or "
                   "raise the cap" % (limit, limit))
-        raise RateLimited(None, reason, wait=1, message=reason,
-                          reset_at=time.time() + 1)
+        raise RateLimited(None, reason, wait=5, message=reason,
+                          reset_at=time.time() + 5, error_code="pool_busy")
     if (model and candidates
             and all(a.blocked_by_model_cooldown(model) for a in candidates)):
         # 全部候选都只差"这个模型的上游窗口恢复"：这是**等待**，不是故障。
@@ -23990,7 +24276,7 @@ class Handler(BaseHTTPRequestHandler):
             super().finish()
         except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
             pass
-    server_version = "wb-proxy/2.3.7"
+    server_version = "wb-proxy/2.4.5"
     def log_message(self, fmt, *args):
         # 静默过滤前端看板高频定时心跳的正常 200 GET 请求（/logs、/usage、/accounts 轮询等）
         # 避免自增死循环刷屏与日志污染。遇 4xx/5xx 异常或所有非 GET 业务操作依然如实记录。
@@ -24440,12 +24726,13 @@ class Handler(BaseHTTPRequestHandler):
         if exc.detail and not custom:
             detail = " - " + exc.detail[:200]
         reset_at = rate_limit_reset_at(exc)
+        err_code = getattr(exc, "error_code", None) or 429
         if getattr(self, "_capture", None) is not None:
             # 内部复用（MCP tools/call）：同 _error，跳过 body 排空，只收形状。
             error = {
                 "message": text + detail + rate_limit_reset_note(reset_at),
                 "type": "rate_limit_error",
-                "code": 429,
+                "code": err_code,
                 "retry_after": wait,
             }
             if reset_at:
@@ -24459,7 +24746,7 @@ class Handler(BaseHTTPRequestHandler):
         error = {
             "message": text + detail + rate_limit_reset_note(reset_at),
             "type": "rate_limit_error",
-            "code": 429,
+            "code": err_code,
             "retry_after": wait,
         }
         if reset_at:
@@ -25082,6 +25369,9 @@ class Handler(BaseHTTPRequestHandler):
         }
         if not crypto_ok:
             info["crypto_error"] = crypto_reason
+        settings_err = wb_settings.settings_load_error(ACCOUNTS_DIR)
+        if settings_err:
+            info["settings_parse_error"] = settings_err
         # Whether a key exists is not a secret; its value never leaves the
         # process, and the settings endpoint only reports a masked form.
         info["api_key_set"] = bool(API_KEY)
@@ -25109,8 +25399,6 @@ class Handler(BaseHTTPRequestHandler):
         max_uses = max(1, min(10, max_uses))
         blocks = []
         chat_obj = None
-        account = None
-        effort = None
         rounds = 0
         for round_number in range(max_uses):
             body = dict(chat_req)
@@ -25123,12 +25411,30 @@ class Handler(BaseHTTPRequestHandler):
                     body["tools"] = kept
                 else:
                     body.pop("tools", None)
-            upstream, account, effort = open_upstream_with_fallback(
-                body, session_key=session_key, target_realm=req_realm,
-                allow_realm_fallback=not explicit_realm,
-                **key_open_kwargs(getattr(self, "key_entry", None)))
+            round_started = time.time()
+            upstream, account, effort, served_realm = (
+                wb_realm_fallback.open_cross_upstream(
+                    body, session_key=session_key, target_realm=req_realm,
+                    allow_realm_fallback=wb_realm_fallback.allow_fallback(explicit_realm),
+                    **key_open_kwargs(getattr(self, "key_entry", None))))
             with upstream:
                 chat_obj = aggregate_stream(upstream, model, None)
+                # 每一轮都是独立的上游计费事件；按该轮真实流、账号和出口结算，
+                # 不能在循环结束后只拿末轮用量记到最初的 WorkBuddy 出口。
+                if not getattr(upstream, "_wb_billed_model", None) \
+                        and body.get("model") != model:
+                    try:
+                        upstream._wb_billed_model = body.get("model")
+                    except Exception:
+                        pass
+                try:
+                    record_upstream_usage(
+                        upstream, model, chat_obj.get("usage"), stream=False,
+                        elapsed_ms=int((time.time() - round_started) * 1000), fp=fp,
+                        account=account.uid if account else None,
+                        realm=served_realm, key=self._key_id(), effort=effort)
+                except Exception:
+                    pass
             calls = internal_calls_from_chat(chat_obj, web_tools=True)
             if not calls:
                 break
@@ -25169,14 +25475,6 @@ class Handler(BaseHTTPRequestHandler):
             tool_uses = sum(1 for block in blocks
                             if block.get("type") == "server_tool_use")
             usage["server_tool_use"] = {"web_search_requests": max(1, tool_uses)}
-        wall = int((time.time() - t_start) * 1000)
-        try:
-            record_upstream_usage(None, model, chat_obj.get("usage"), stream=False,
-                                  elapsed_ms=wall, fp=fp,
-                                  account=account.uid if account else None,
-                                  realm=req_realm, key=self._key_id(), effort=effort)
-        except Exception:
-            pass
         if not want_stream:
             return self._json(200, result)
         return self._send_anthropic_result_sse(result)
@@ -25450,6 +25748,7 @@ class Handler(BaseHTTPRequestHandler):
         # are actually servable (issue #667).
         info.update(pool_readiness())
         info["api_key_required"] = auth_required()
+        info["settings_parse_error"] = wb_settings.settings_load_error(ACCOUNTS_DIR)
         try:
             cfg = wb_codearts.load_config(ACCOUNTS_DIR)
             codearts = {"configured": wb_codearts.configured_config(cfg),
@@ -26077,8 +26376,12 @@ class Handler(BaseHTTPRequestHandler):
                    for value in (since, until)):
                 return self._error(400, "Invalid usage range", "invalid_request_error")
         closed = period == "custom" and until is not None and until <= time.time()
+        req_realm = (query.get("realm") or [None])[0] or self.headers.get("X-Realm") or "all"
+        if req_realm not in ("intl", "cn", "codearts", "all"):
+            req_realm = "all"
         return self._json_panel(200, USAGE_BOARD.request(
-            (period, since, until), (query.get("rev") or [None])[0],
+            (period, since, until, req_realm, _pricing_stats_key(_pricing_inputs())),
+            (query.get("rev") or [None])[0],
             (query.get("matrix_rev") or [None])[0],
             preview_revision=(query.get("preview_rev") or [None])[0],
             closed=closed, force=query.get("refresh") == ["1"]))
@@ -26587,12 +26890,30 @@ class Handler(BaseHTTPRequestHandler):
             raise
         except Exception:
             raise BadJSON()
+    def _normalize_image_payload(self, payload):
+        """Convert unsupported vision image formats per image_format_policy.
+
+        Runs after the body is parsed and before any route sees it, so both
+        JSON data URLs and `/v1/images/edits` multipart (already turned into
+        data URLs by wb_media) follow one code path. Conversion failure is a
+        clear 415 instead of forwarding bytes the upstream rejects.
+        """
+        if not isinstance(payload, dict):
+            return payload
+        try:
+            wb_image_format.normalize_payload(payload, ACCOUNTS_DIR)
+        except wb_image_format.ImageConversionError as exc:
+            self._error(415, str(exc), "invalid_request_error")
+            return None
+        return payload
+
     def _payload_or_error(self, allow_list=False):
         """Read the body, replying with the right error and returning None."""
         configured_mb = wb_settings.max_payload_mb(ACCOUNTS_DIR)
         limit = configured_mb * 1024 * 1024 if configured_mb is not None else MAX_PAYLOAD_BYTES
         try:
-            return self._read_payload(max_bytes=limit, allow_list=allow_list)
+            return self._normalize_image_payload(
+                self._read_payload(max_bytes=limit, allow_list=allow_list))
         except BodyTooLarge as exc:
             self._reject_body_after_reply = True
             message = ("payload too large (%d bytes > %d limit)"
@@ -26778,6 +27099,40 @@ class Handler(BaseHTTPRequestHandler):
                     "required": ["task_id"],
                 },
             },
+            {
+                "name": "get_credit_balance",
+                "description": ("只读查询账户积分余额汇总（仅读本地缓存快照，不发上游请求、"
+                                "不扣积分；balance 为 null 表示暂无有效快照而非 0）。"),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "realm": {
+                            "type": "string",
+                            "enum": ["cn", "intl", "codearts", "all"],
+                            "description": "出口：cn/intl/codearts/all；不给则按 Key 绑定或默认出口",
+                        },
+                    },
+                },
+            },
+            {
+                "name": "get_model_remaining",
+                "description": ("只读查询模型 24h 滚动剩余额度估算与账号可用分布"
+                                "（仅读本地缓存，不发上游请求、不扣积分）。"),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "model": {
+                            "type": "string",
+                            "description": "模型名筛选（小写子串模糊匹配，如 deepseek-v4.1-flash）；不给返回全部模型",
+                        },
+                        "realm": {
+                            "type": "string",
+                            "enum": ["cn", "intl", "codearts", "all"],
+                            "description": "出口：cn/intl/codearts/all；不给则按 Key 绑定或默认出口",
+                        },
+                    },
+                },
+            },
         ]
         try:
             watermark_on = bool(wb_settings.watermark_config(ACCOUNTS_DIR)["enabled"])
@@ -26815,6 +27170,8 @@ class Handler(BaseHTTPRequestHandler):
             "generate_video": self._mcp_generate_video,
             "get_video_task": self._mcp_get_video_task,
             "strip_watermark": self._mcp_strip_watermark,
+            "get_credit_balance": self._mcp_get_credit_balance,
+            "get_model_remaining": self._mcp_get_model_remaining,
         }
         handler = handlers.get(name)
         if handler is None:
@@ -26835,6 +27192,114 @@ class Handler(BaseHTTPRequestHandler):
         if isinstance(realm, str) and realm.strip():
             query["realm"] = [realm.strip()]
         return self._capture_call(self._get_media_models, query)
+
+    def _mcp_resolve_preflight_realm(self, arguments):
+        """Resolve realm for read-only MCP preflight tools while enforcing Key binding."""
+        valid = ("cn", "intl", "codearts", "all")
+        raw_realm = arguments.get("realm")
+        bound = ""
+        try:
+            bound = str(self._key_realm() or "").strip().lower()
+        except Exception:
+            bound = ""
+        if raw_realm is not None:
+            if not isinstance(raw_realm, str):
+                raise wb_mcp.ToolError("realm 必须是字符串（cn/intl/codearts/all）")
+            req_realm = raw_realm.strip().lower()
+            if req_realm not in valid:
+                raise wb_mcp.ToolError("realm 只能是 cn、intl、codearts 或 all")
+            if bound and req_realm != bound:
+                raise wb_mcp.ToolError(
+                    "当前 API Key 已绑定到 %s 出口，不能查询 %s 出口" % (bound, req_realm)
+                )
+            return req_realm
+        return self._request_realm() or CURRENT_REALM
+
+    def _mcp_get_credit_balance(self, arguments):
+        """Read-only cached account credit balance summary (zero upstream calls)."""
+        realm = self._mcp_resolve_preflight_realm(arguments)
+        summary = credit_balance_summary(
+            realm, allowed_accounts=self._key_allowed_accounts())
+        return 200, summary
+
+    def _mcp_get_model_remaining(self, arguments):
+        """Read-only 24h rolling model remaining estimates from local cache."""
+        realm = self._mcp_resolve_preflight_realm(arguments)
+        raw_model = arguments.get("model")
+        if raw_model is not None and not isinstance(raw_model, str):
+            raise wb_mcp.ToolError("model 必须是字符串")
+        needle = str(raw_model or "").strip().lower()
+        allowed = self._key_allowed_accounts()
+        snap = remaining_usage() or {}
+        row_keys = (
+            "uid", "nickname", "realm", "model", "used", "budget",
+            "budget_min", "budget_max", "samples", "remaining", "used_pct",
+            "window_start", "window_iso", "reset_at", "reset_iso",
+            "cooling", "estimated",
+        )
+        filtered_rows = []
+        totals = {}
+        for row in snap.get("rows") or []:
+            if not isinstance(row, dict):
+                continue
+            row_uid = row.get("uid")
+            if allowed is not None and row_uid not in allowed:
+                continue
+            row_realm = str(row.get("realm") or "")
+            if realm != "all" and row_realm != realm:
+                continue
+            row_model = str(row.get("model") or "")
+            if needle and needle not in row_model.lower():
+                continue
+            copied = {k: row.get(k) for k in row_keys if k in row}
+            filtered_rows.append(copied)
+
+            agg = totals.get((row_realm, row_model))
+            if agg is None:
+                agg = totals[(row_realm, row_model)] = {
+                    "realm": row_realm,
+                    "model": row_model,
+                    "total_remaining": None,
+                    "budget": row.get("budget"),
+                    "pairs": 0,
+                    "available": 0,
+                    "cooling": 0,
+                    "unknown": 0,
+                    "estimated": 0,
+                }
+            agg["pairs"] += 1
+            if row.get("cooling"):
+                agg["cooling"] += 1
+            if row.get("estimated"):
+                agg["estimated"] += 1
+            rem = row.get("remaining")
+            if rem is None:
+                agg["unknown"] += 1
+            else:
+                agg["total_remaining"] = (agg["total_remaining"] or 0) + rem
+                if not row.get("cooling"):
+                    agg["available"] += 1
+
+        models = sorted(
+            totals.values(),
+            key=lambda m: (
+                m["total_remaining"] is None,
+                -(m["total_remaining"] or 0),
+                m["realm"],
+                m["model"],
+            ),
+        )
+        payload = {
+            "realm": realm,
+            "model_filter": needle or None,
+            "window_seconds": snap.get("window_seconds", LIMIT_WINDOW_SECONDS),
+            "generated_at": snap.get("generated_at"),
+            "generated_iso": snap.get("generated_iso"),
+            "estimated": any(bool(r.get("estimated")) for r in filtered_rows),
+            "models": models,
+            "rows": filtered_rows,
+        }
+        return 200, _redact_account_names(payload)
 
     def _mcp_image_payload(self, arguments, edit):
         prompt = arguments.get("prompt")
@@ -27253,12 +27718,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._error(400, "invalid multipart body", "invalid_request_error")
                 return None
             try:
-                return wb_media.parse_edit_multipart(raw, content_type)
+                return self._normalize_image_payload(
+                    wb_media.parse_edit_multipart(raw, content_type))
             except wb_media.MediaError as exc:
                 self._media_error(exc)
                 return None
         try:
-            return self._read_payload(max_bytes=limit, allow_list=False)
+            return self._normalize_image_payload(
+                self._read_payload(max_bytes=limit, allow_list=False))
         except BodyTooLarge as exc:
             self._reject_body_after_reply = True
             self._error(413, "payload too large (%d bytes > %d limit)" % (exc.length, limit),
@@ -28294,10 +28761,25 @@ class Handler(BaseHTTPRequestHandler):
         })
 
     def _handle_settings_save(self):
-        """Persist panel-managed settings from the web settings tab."""
+        """Persist panel-managed settings cleanly, refusing writes to corrupt settings.json."""
         payload = self._payload_or_error()
         if payload is None:
             return
+        settings_err = wb_settings.settings_load_error(ACCOUNTS_DIR)
+        if settings_err:
+            return self._error(
+                409,
+                "settings.json 解析失败 (%s)，已拒绝覆盖原文件；损坏备份位于 %s"
+                % (settings_err["error"], settings_err["backup"] or settings_err["path"]),
+                "settings_corrupt",
+            )
+        try:
+            return Handler._apply_settings_save(self, payload)
+        except wb_settings.SettingsCorrupt as exc:
+            return self._error(409, str(exc), "settings_corrupt")
+
+    def _apply_settings_save(self, payload):
+        """Persist panel-managed settings from the web settings tab."""
         reply = {}
         if "api_keys" in payload:
             raw = payload.get("api_keys")
@@ -28651,6 +29133,20 @@ class Handler(BaseHTTPRequestHandler):
                                    "invalid_request_error")
             wb_settings.set_unified_models_enabled(ACCOUNTS_DIR, raw)
             reply["unified_models_enabled"] = raw
+        if "codearts_pricing_estimate" in payload:
+            raw = payload.get("codearts_pricing_estimate")
+            if not isinstance(raw, bool):
+                return self._error(400, "codearts_pricing_estimate must be true or false",
+                                   "invalid_request_error")
+            reply["codearts_pricing_estimate"] = \
+                wb_settings.set_codearts_pricing_estimate_enabled(ACCOUNTS_DIR, raw)
+        if "stats_model_aliases" in payload:
+            raw = payload.get("stats_model_aliases")
+            if not isinstance(raw, dict):
+                return self._error(400, "stats_model_aliases must be an object",
+                                   "invalid_request_error")
+            reply["stats_model_aliases"] = wb_settings.set_stats_model_aliases(
+                ACCOUNTS_DIR, raw)
         if "claude_aliases" in payload:
             try:
                 cleaned = wb_settings.set_claude_aliases(
@@ -28714,8 +29210,8 @@ class Handler(BaseHTTPRequestHandler):
             password = payload.get("panel_password") or ""
             try:
                 valid = wb_settings.verify_panel_password(ACCOUNTS_DIR, password)
-            except wb_settings.PanelPasswordCryptoError as exc:
-                log("panel      : crypto failure verifying password: %s" % exc)
+            except (wb_settings.PanelPasswordCryptoError, wb_settings.SettingsCorrupt) as exc:
+                log("panel      : failed verifying password: %s" % exc)
                 return self._error(500, str(exc), "server_error")
             if not valid:
                 return self._error(401, "invalid panel password",
@@ -28810,6 +29306,12 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 return self._error(400, str(exc), "invalid_request_error")
             reply["daily_chat_web_concurrency"] = raw
+        if "image_format_policy" in payload:
+            try:
+                reply["image_format_policy"] = wb_settings.set_image_format_policy(
+                    ACCOUNTS_DIR, payload.get("image_format_policy"))
+            except ValueError as exc:
+                return self._error(400, str(exc), "invalid_request_error")
         if "daily_chat_models" in payload:
             # Ordered candidate list: first entry runs first, the rest are the
             # fallback combination. An empty list means "automatic". Every id
@@ -28926,6 +29428,18 @@ class Handler(BaseHTTPRequestHandler):
                                    "invalid_request_error")
             wb_settings.set_realm_fallback_enabled(ACCOUNTS_DIR, raw)
             reply["realm_fallback_enabled"] = raw
+        if "realm_fallback_chain" in payload:
+            try:
+                reply["realm_fallback_chain"] = wb_settings.set_realm_fallback_chain(
+                    ACCOUNTS_DIR, payload.get("realm_fallback_chain"))
+            except ValueError as exc:
+                return self._error(400, str(exc), "invalid_request_error")
+        if "realm_fallback_key_realm" in payload:
+            try:
+                reply["realm_fallback_key_realm"] = wb_settings.set_realm_fallback_key_realm(
+                    ACCOUNTS_DIR, payload.get("realm_fallback_key_realm"))
+            except ValueError as exc:
+                return self._error(400, str(exc), "invalid_request_error")
         if "restriction_hold_seconds" in payload:
             raw = payload.get("restriction_hold_seconds")
             try:
@@ -29263,7 +29777,10 @@ class Handler(BaseHTTPRequestHandler):
                 entry = wb_settings._clean_slot_entry(item)
                 if entry is not None:
                     cleaned.append(entry)
-            saved = wb_settings.set_proxy_slots(ACCOUNTS_DIR, cleaned)
+            try:
+                saved = wb_settings.set_proxy_slots(ACCOUNTS_DIR, cleaned)
+            except wb_settings.SettingsCorrupt as exc:
+                return self._error(409, str(exc), "settings_corrupt")
             if POOL:
                 # A slot may have been removed: unbind anyone still naming it
                 # before recomputing, so a stale id cannot survive.
@@ -29800,7 +30317,10 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(models, list):
             return self._error(400, "models must be a list",
                                "invalid_request_error")
-        selection = wb_settings.set_agent_model_selection(ACCOUNTS_DIR, models)
+        try:
+            selection = wb_settings.set_agent_model_selection(ACCOUNTS_DIR, models)
+        except wb_settings.SettingsCorrupt as exc:
+            return self._error(409, str(exc), "settings_corrupt")
         log("agents model selection: %d model(s)" % len(selection),
             tag="agents")
         return self._json(200, {
@@ -29831,8 +30351,8 @@ class Handler(BaseHTTPRequestHandler):
             password = str(payload.get("password") or "")
             try:
                 valid = wb_settings.verify_panel_password(ACCOUNTS_DIR, password)
-            except wb_settings.PanelPasswordCryptoError as exc:
-                log("panel      : crypto failure verifying password: %s" % exc)
+            except (wb_settings.PanelPasswordCryptoError, wb_settings.SettingsCorrupt) as exc:
+                log("panel      : failed verifying password: %s" % exc)
                 return self._error(500, str(exc), "server_error")
             if not valid:
                 with _login_lock:
@@ -29859,8 +30379,8 @@ class Handler(BaseHTTPRequestHandler):
             new = str(payload.get("new") or "")
             try:
                 valid = wb_settings.verify_panel_password(ACCOUNTS_DIR, current)
-            except wb_settings.PanelPasswordCryptoError as exc:
-                log("panel      : crypto failure verifying current password: %s" % exc)
+            except (wb_settings.PanelPasswordCryptoError, wb_settings.SettingsCorrupt) as exc:
+                log("panel      : failed verifying current password: %s" % exc)
                 return self._error(500, str(exc), "server_error")
             if not valid:
                 return self._error(401, "current password is wrong", "invalid_request_error")
@@ -29868,14 +30388,18 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(400, "new password must be at least 4 characters", "invalid_request_error")
             try:
                 wb_settings.set_panel_password(ACCOUNTS_DIR, new)
-            except wb_settings.PanelPasswordCryptoError as exc:
-                log("panel      : crypto failure setting password: %s" % exc)
+            except (wb_settings.PanelPasswordCryptoError, wb_settings.SettingsCorrupt) as exc:
+                log("panel      : failed setting password: %s" % exc)
                 return self._error(500, str(exc), "server_error")
             log("panel      : password changed")
+            current_tok = self._panel_token()
             if new != wb_settings.DEFAULT_PANEL_PASSWORD:
-                # Rotating the password invalidates every other browser session.
-                PANEL.revoke_all()
-            token = PANEL.create()
+                # Rotating the password invalidates every other browser session
+                # while keeping this caller's session alive so in-flight polls
+                # on the same tab cannot race into a spurious 401 logout.
+                PANEL.revoke_others(current_tok)
+            token = (current_tok if (current_tok and PANEL.valid(current_tok))
+                     else PANEL.create())
             return self._json(200, {
                 "ok": True, "token": token,
                 "using_default_password":
@@ -30007,6 +30531,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, result)
             if not uid:
                 return self._error(400, "uid required", "invalid_request_error")
+            if path == "/codearts/accounts/credits":
+                # 明细积分：套餐有效期 + 积分构成 + 活动积分到期（只读）。
+                return self._json(200, wb_codearts.credit_detail(cfg, uid))
             if path == "/codearts/accounts/proxy":
                 result = wb_codearts.set_proxy_slot(
                     cfg, uid, payload.get("slot_id"))
@@ -30955,6 +31482,30 @@ class Handler(BaseHTTPRequestHandler):
             if updated is None:
                 return self._error(404, "no such account")
             log("account %s weight set to %d" % (uid[:8], weight))
+        if "reserveCreditsOverride" in payload:
+            raw_ro = payload.get("reserveCreditsOverride")
+            if raw_ro is None or (isinstance(raw_ro, str) and not raw_ro.strip()):
+                override_val = None
+            elif isinstance(raw_ro, bool):
+                return self._error(
+                    400, "reserveCreditsOverride must be a non-negative integer or null"
+                )
+            else:
+                try:
+                    if isinstance(raw_ro, float) and not raw_ro.is_integer():
+                        raise ValueError("not an integer")
+                    override_val = int(raw_ro.strip()) if isinstance(raw_ro, str) else int(raw_ro)
+                except (TypeError, ValueError):
+                    return self._error(
+                        400, "reserveCreditsOverride must be a non-negative integer or null"
+                    )
+                if override_val < 0:
+                    return self._error(400, "reserveCreditsOverride must be >= 0")
+            updated = POOL.set_reserve_credits_override(uid, override_val)
+            if updated is None:
+                return self._error(404, "no such account")
+            log("account %s reserveCreditsOverride set to %s"
+                % (uid[:8], "inherit" if override_val is None else str(override_val)))
         if "note" in payload:
             updated = POOL.set_note(uid, payload.get("note"))
             if updated is None:
@@ -30991,8 +31542,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(
                 400,
                 "nothing to update: pass 'enabled', 'tasksEnabled', 'proxy', "
-                "'proxySlot', 'weight', 'note', 'group', 'disabledModels' "
-                "or 'poolScope'"
+                "'proxySlot', 'weight', 'reserveCreditsOverride', 'note', "
+                "'group', 'disabledModels' or 'poolScope'"
             )
         return self._json_panel(200, {"account": updated})
 
@@ -31274,9 +31825,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._handle_codearts_responses(
                     chat_req, session_key, model, want_stream, compaction,
                     custom_names, request_meta, ns_map, fp, t_start)
-            upstream, account, effort = open_upstream_with_fallback(
+            upstream, account, effort, served_realm = wb_realm_fallback.open_cross_upstream(
                 chat_req, session_key=session_key, target_realm=req_realm,
-                allow_realm_fallback=not explicit_realm,
+                allow_realm_fallback=wb_realm_fallback.allow_fallback(explicit_realm),
                 **key_open_kwargs(getattr(self, "key_entry", None)))
         except PinnedAccountError as exc:
             record_error(model, exc.status, exc.message[:200],
@@ -31328,15 +31879,15 @@ class Handler(BaseHTTPRequestHandler):
             if compaction:
                 return self._responses_compaction_response(
                     upstream, model, fp, account, t_start, want_stream,
-                    session_key=session_key, realm=req_realm)
+                    session_key=session_key, realm=served_realm)
             if want_stream:
                 return self._responses_stream_response(
                     upstream, model, custom_names, request_meta, fp, account, t_start, ns_map,
-                    base_body=chat_req, session_key=session_key, realm=req_realm,
+                    base_body=chat_req, session_key=session_key, realm=served_realm,
                     effort=effort)
             return self._responses_nonstream_response(
                 upstream, model, custom_names, request_meta, fp, account, t_start, ns_map,
-                base_body=chat_req, session_key=session_key, realm=req_realm,
+                base_body=chat_req, session_key=session_key, realm=served_realm,
                 effort=effort)
 
     def _responses_compaction_response(self, upstream, model, fp, account, t_start,
@@ -31668,9 +32219,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._messages_web_loop(
                     chat_req, session_key, req_realm, explicit_realm, model,
                     want_stream, fp, t_start, web_meta)
-            upstream, account, effort = open_upstream_with_fallback(
+            upstream, account, effort, served_realm = wb_realm_fallback.open_cross_upstream(
                 chat_req, session_key=session_key, target_realm=req_realm,
-                allow_realm_fallback=not explicit_realm,
+                allow_realm_fallback=wb_realm_fallback.allow_fallback(explicit_realm),
                 **key_open_kwargs(getattr(self, "key_entry", None)))
         except PinnedAccountError as exc:
             record_error(model, exc.status, exc.message[:200],
@@ -31723,8 +32274,9 @@ class Handler(BaseHTTPRequestHandler):
                                          "upstream %s: %s" % (exc.code, detail))
         except Exception as exc:
             message = str(exc)
-            low = message.lower()
-            status = 503 if ("no account" in low or "no enabled account" in low) else 502
+            # 池空的真实文案是 "no usable account for realm ..."；只匹配
+            # "no account" 永远命中不了，会把该等的 503 报成该查的 502。
+            status = 503 if message.startswith("no usable account") else 502
             record_error(model, status, message,
                          elapsed_ms=int((time.time() - t_start) * 1000),
                          account=getattr(exc, "account_uid", None),
@@ -31737,11 +32289,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._messages_stream_response(
                     upstream, model, fp, account, t_start,
                     base_body=chat_req, session_key=session_key,
-                    realm=req_realm, effort=effort, web_meta=web_meta)
+                    realm=served_realm, effort=effort, web_meta=web_meta)
             return self._messages_nonstream_response(
                 upstream, model, fp, account, t_start,
                 base_body=chat_req, session_key=session_key,
-                realm=req_realm, effort=effort, web_meta=web_meta)
+                realm=served_realm, effort=effort, web_meta=web_meta)
 
     def _messages_nonstream_response(self, upstream, model, fp, account, t_start,
                                      base_body=None, session_key=None, realm=None,
@@ -32243,9 +32795,11 @@ class Handler(BaseHTTPRequestHandler):
                 if not _chat_slots.acquire(timeout=CHAT_SLOT_WAIT_SECONDS):
                     message = ("gateway is at its concurrent chat limit "
                                "(%d in flight); retry shortly" % MAX_CONCURRENT_CHAT)
-                    record_error(payload.get("model") or "unknown", 503, message,
+                    record_error(payload.get("model") or "unknown", 429, message,
                                  stream=payload.get("stream"), key=self._key_id())
-                    return self._anthropic_error(503, message, "overloaded_error")
+                    return self._anthropic_rate_limited(
+                        RateLimited(None, message, wait=5, message=message,
+                                    reset_at=time.time() + 5, error_code="pool_busy"))
                 try:
                     return self._handle_messages(payload)
                 finally:
@@ -32254,8 +32808,13 @@ class Handler(BaseHTTPRequestHandler):
             # Take a slot for the duration; release it in finally so every early
             # return (including client disconnects) gives the slot back.
             if not _chat_slots.acquire(timeout=CHAT_SLOT_WAIT_SECONDS):
-                return self._error(503, "gateway is at its concurrent chat limit "
-                                        "(%d in flight); retry shortly" % MAX_CONCURRENT_CHAT)
+                message = ("gateway is at its concurrent chat limit "
+                           "(%d in flight); retry shortly" % MAX_CONCURRENT_CHAT)
+                record_error(payload.get("model") or "unknown", 429, message,
+                             stream=payload.get("stream"), key=self._key_id())
+                return self._rate_limited(
+                    RateLimited(None, message, wait=5, message=message,
+                                reset_at=time.time() + 5, error_code="pool_busy"))
             try:
                 return self._dispatch_chat_post(path, payload)
             finally:
@@ -32325,9 +32884,9 @@ class Handler(BaseHTTPRequestHandler):
             key_blocked = self._key_model_error(payload.get("model"))
             if key_blocked:
                 return self._error(400, key_blocked, "invalid_request_error")
-            upstream, account, effort = open_upstream_with_fallback(
+            upstream, account, effort, served_realm = wb_realm_fallback.open_cross_upstream(
                 payload, session_key=session_key, target_realm=req_realm,
-                allow_realm_fallback=not explicit_realm,
+                allow_realm_fallback=wb_realm_fallback.allow_fallback(explicit_realm),
                 prebuilt_body=forwarded, defer_egress_success=True,
                 **key_open_kwargs(getattr(self, "key_entry", None)))
         except PinnedAccountError as exc:
@@ -32382,19 +32941,23 @@ class Handler(BaseHTTPRequestHandler):
             def reopen_stream():
                 # Same account, same egress: only the TCP connection is new.
                 return open_upstream(
-                    payload, session_key=session_key, target_realm=req_realm,
+                    payload, session_key=session_key, target_realm=served_realm,
                     prebuilt_body=forwarded, pin_account=account,
                     defer_egress_success=True,
                     **key_open_kwargs(getattr(self, "key_entry", None)))
             if want_stream:
                 return self._chat_stream_response(
                     upstream, model, fp, account, t_start, effort=effort,
-                    reopen=reopen_stream)
+                    # 回退到 CodeArts 之后没有「同号重连」这回事：realm 变了，
+                    # 不能拿 CodeArts 的流去跟 WorkBuddy 的账号配对。
+                    reopen=None if served_realm == "codearts" else reopen_stream,
+                    realm=served_realm)
             return self._chat_nonstream_response(
-                upstream, model, fp, account, t_start, effort=effort)
+                upstream, model, fp, account, t_start, effort=effort,
+                realm=served_realm)
 
     def _open_codearts_chat(self, payload, session_key):
-        """选号并打开 CodeArts 的 SSE 上游；返回 (stream, account, model)。"""
+        """选号并打开 CodeArts 的 SSE 上游；返回 (stream, account, model, effort)。"""
         cfg = wb_codearts.load_config(ACCOUNTS_DIR)
         if not wb_codearts.configured_config(cfg):
             # 本地配置问题，按 400 回：502 会让人以为上游坏了。
@@ -32403,7 +32966,10 @@ class Handler(BaseHTTPRequestHandler):
         body = wb_codearts.build_chat_body(payload, session_key)
         stream, account, model = wb_codearts.open_chat(
             cfg, body, session_key, allowed_accounts=self._key_allowed_accounts())
-        return stream, account, model
+        # 上游实际采用的思考强度（build_chat_body 已按模型校验/归一化），
+        # 供 usage 记录与面板「推理强度」列展示；客户端没给就是空串。
+        effort = str(body.get("reasoning_effort") or "").strip().lower()
+        return stream, account, model, effort
 
     def _codearts_error(self, model, exc, t_start, realm):
         """把 CodeArts 异常落一条用量行，再回一个可读的 OpenAI 错误。"""
@@ -32426,6 +32992,8 @@ class Handler(BaseHTTPRequestHandler):
             reset_at = time.time() + 2
         elif isinstance(exc, wb_codearts.CodeArtsError) and exc.status == 429:
             status, err_type = 429, "rate_limit_error"
+        elif isinstance(exc, wb_codearts.CodeArtsError) and exc.status in (400, 422):
+            status = 400
         else:
             status = 502
         record_error(model, status, str(exc)[:200], elapsed_ms=elapsed,
@@ -32439,44 +33007,63 @@ class Handler(BaseHTTPRequestHandler):
         t_start = time.time()
         fp = prompt_fingerprint(payload.get("messages"))
         try:
-            upstream, account, billed_model = self._open_codearts_chat(
-                payload, session_key)
+            upstream, account, effort, served_realm = (
+                wb_realm_fallback.open_cross_upstream(
+                    payload, session_key=session_key, target_realm="codearts",
+                    allow_realm_fallback=wb_realm_fallback.allow_fallback_for(self),
+                    allowed_accounts=self._key_allowed_accounts(),
+                    primary_opener=lambda: self._open_codearts_chat(payload, session_key)))
         except wb_codearts.CodeArtsError as exc:
             return self._codearts_error(model, exc, t_start, realm)
-        log("codearts chat: model=%s stream=%s msgs=%d key=%s"
-            % (billed_model or model, want_stream,
-               len(payload.get("messages") or []),
-               key_label(self._key_id()) or "-"))
+        except RateLimited as exc:
+            return self._rate_limited(exc)
+        except Exception as exc:
+            return upstream_failure_response(self, model, exc, t_start,
+                                             self._key_id())
+        log("codearts chat: model=%s stream=%s msgs=%d realm=%s key=%s"
+            % (model, want_stream, len(payload.get("messages") or []),
+               served_realm, key_label(self._key_id()) or "-"))
         with upstream:
             if want_stream:
                 return self._chat_stream_response(
-                    upstream, model, fp, account, t_start, realm=realm)
+                    upstream, model, fp, account, t_start, effort=effort,
+                    realm=served_realm)
             return self._chat_nonstream_response(
-                upstream, model, fp, account, t_start, realm=realm)
+                upstream, model, fp, account, t_start, effort=effort,
+                realm=served_realm)
 
     def _handle_codearts_responses(self, chat_req, session_key, model, want_stream,
                                    compaction, custom_names, request_meta, ns_map,
                                    fp, t_start):
         """`/v1/responses` 的 CodeArts 分支。"""
         try:
-            upstream, account, effort = self._open_codearts_chat(
-                chat_req, session_key)
+            upstream, account, effort, served_realm = (
+                wb_realm_fallback.open_cross_upstream(
+                    chat_req, session_key=session_key, target_realm="codearts",
+                    allow_realm_fallback=wb_realm_fallback.allow_fallback_for(self),
+                    allowed_accounts=self._key_allowed_accounts(),
+                    primary_opener=lambda: self._open_codearts_chat(chat_req, session_key)))
         except wb_codearts.CodeArtsError as exc:
             return self._codearts_error(model, exc, t_start, "codearts")
+        except RateLimited as exc:
+            return self._rate_limited(exc)
+        except Exception as exc:
+            return upstream_failure_response(self, model, exc, t_start,
+                                             self._key_id())
         with upstream:
             if compaction:
                 return self._responses_compaction_response(
                     upstream, model, fp, account, t_start, want_stream,
-                    session_key=session_key, realm="codearts")
+                    session_key=session_key, realm=served_realm)
             if want_stream:
                 return self._responses_stream_response(
                     upstream, model, custom_names, request_meta, fp, account,
                     t_start, ns_map, base_body=chat_req, session_key=session_key,
-                    realm="codearts", effort=effort)
+                    realm=served_realm, effort=effort)
             return self._responses_nonstream_response(
                 upstream, model, custom_names, request_meta, fp, account,
                 t_start, ns_map, base_body=chat_req, session_key=session_key,
-                realm="codearts", effort=effort, allow_web_tools=False)
+                realm=served_realm, effort=effort, allow_web_tools=False)
 
     def _codearts_anthropic_error(self, model, exc, t_start, realm):
         reset_at = None
@@ -32490,6 +33077,10 @@ class Handler(BaseHTTPRequestHandler):
             reset_at = time.time() + 2
         elif isinstance(exc, wb_codearts.CodeArtsError) and exc.status == 429:
             status, etype = 429, "rate_limit_error"
+        elif isinstance(exc, wb_codearts.CodeArtsError) and exc.status in (400, 422):
+            # 上游 422（参数/模型被拒）是「这个请求不对」，换账号也修不好，
+            # 报成 502 只会让客户端盲重试。
+            status, etype = 400, "invalid_request_error"
         else:
             status, etype = 502, "api_error"
         record_error(model, status, str(exc)[:200],
@@ -32501,18 +33092,53 @@ class Handler(BaseHTTPRequestHandler):
                                   fp, t_start):
         """Anthropic Messages 的 CodeArts 分支。"""
         try:
-            upstream, account, effort = self._open_codearts_chat(
-                chat_req, session_key)
+            upstream, account, effort, served_realm = (
+                wb_realm_fallback.open_cross_upstream(
+                    chat_req, session_key=session_key, target_realm="codearts",
+                    allow_realm_fallback=wb_realm_fallback.allow_fallback_for(self),
+                    allowed_accounts=self._key_allowed_accounts(),
+                    primary_opener=lambda: self._open_codearts_chat(chat_req, session_key)))
         except wb_codearts.CodeArtsError as exc:
             return self._codearts_anthropic_error(model, exc, t_start, "codearts")
+        except RateLimited as exc:
+            return self._anthropic_rate_limited(exc)
+        except Exception as exc:
+            # 这条路径以前既不判状态码也不记用量：池空被报成 502，运营者从
+            # usage.jsonl 里根本看不到这次失败。
+            message = str(exc)
+            upstream_code = getattr(exc, "code", None)
+            if upstream_code in (400, 422):
+                detail = ""
+                try:
+                    raw = read_http_error(exc, 300)
+                    detail = (raw.decode("utf-8", "replace")
+                              if isinstance(raw, (bytes, bytearray)) else str(raw or ""))
+                except Exception:
+                    detail = ""
+                record_error(model, 400, message,
+                             elapsed_ms=int((time.time() - t_start) * 1000),
+                             account=getattr(exc, "account_uid", None),
+                             key=self._key_id(), realm="codearts")
+                return self._anthropic_error(
+                    400, "upstream rejected the request: %s%s"
+                    % (message, (" - " + detail.strip()) if detail.strip() else ""),
+                    "invalid_request_error")
+            status = 503 if message.startswith("no usable account") else 502
+            record_error(model, status, message,
+                         elapsed_ms=int((time.time() - t_start) * 1000),
+                         account=getattr(exc, "account_uid", None),
+                         key=self._key_id(), realm="codearts")
+            if status == 503:
+                message += " - add or enable one at the dashboard (/)"
+            return self._anthropic_error(status, message, "api_error")
         with upstream:
             if want_stream:
                 return self._messages_stream_response(
                     upstream, model, fp, account, t_start, base_body=chat_req,
-                    session_key=session_key, realm="codearts", effort=effort)
+                    session_key=session_key, realm=served_realm, effort=effort)
             return self._messages_nonstream_response(
                 upstream, model, fp, account, t_start, base_body=chat_req,
-                session_key=session_key, realm="codearts", effort=effort)
+                session_key=session_key, realm=served_realm, effort=effort)
 
     def _chat_stream_response(self, upstream, model, fp, account, t_start, effort=None,
                               reopen=None, headers_sent=False, retried=False,
@@ -32657,6 +33283,21 @@ class Handler(BaseHTTPRequestHandler):
                         # chunk helpers below must use that same id too.
                         if isinstance(maybe, dict) and maybe.get("model"):
                             maybe["model"] = client_facing_model(self, model)
+                        # A usage-only upstream frame arrives as
+                        # {"choices": [], "usage": {...}}. The usage block was
+                        # hoisted out above and is re-emitted once after the
+                        # finish frame, so what is left here is an empty shell.
+                        # Forwarding it verbatim hands strict clients a chunk
+                        # with an empty choices array, which Google Antigravity
+                        # rejects with "no choices in chunk" - failing the turn
+                        # even though every content frame arrived intact. A
+                        # choice-less frame with no error payload carries no
+                        # content, so drop the shell.
+                        if isinstance(maybe, dict):
+                            maybe_choices = maybe.get("choices")
+                            if (isinstance(maybe_choices, list) and not maybe_choices
+                                    and not maybe.get("error")):
+                                continue
                         cleaned = clean_chunk(
                             json.dumps(maybe, ensure_ascii=False)
                             if isinstance(maybe, dict) else data)
@@ -32830,6 +33471,12 @@ def main():
     if _probe_running_instance(args):
         return
     api_key_generated = _bootstrap_runtime(args)
+    try:
+        wb_image_format.set_logger(
+            lambda event: log("image format: %s" % json.dumps(event, ensure_ascii=False),
+                              tag="media"))
+    except Exception:
+        pass
     if _report_first_run(args):
         return
     _log_startup_summary(args, api_key_generated)
@@ -33029,11 +33676,28 @@ def _bootstrap_runtime(args):
     # 条日志与后续行落在两个时区里。关着的时候 wb_time 全是直通，行为与上游
     # 完全一致。
     configure_timezone()
+    settings_err = wb_settings.settings_load_error(ACCOUNTS_DIR)
+    if settings_err:
+        log(
+            "ERROR: settings.json 解析失败 (%s)，已保留损坏备份于 %s；修复前将拒绝写入覆盖与默认密码回退"
+            % (settings_err["error"], settings_err["backup"] or settings_err["path"]),
+            level="ERROR",
+            tag="settings",
+        )
     # LAN mode must not ship a known key: the gateway spends the account's own
     # upstream quota, so a guessable default lets anyone on the network drain
     # it. Generate one on first use, persist it, and reuse it afterwards.
     if args.lan and not API_KEY:
-        API_KEY, api_key_generated = wb_settings.ensure_launcher_key(ACCOUNTS_DIR)
+        try:
+            API_KEY, api_key_generated = wb_settings.ensure_launcher_key(ACCOUNTS_DIR)
+        except wb_settings.SettingsCorrupt as exc:
+            log(
+                "ERROR: %s；本次启动改用仅内存临时密钥" % exc,
+                level="ERROR",
+                tag="settings",
+            )
+            API_KEY = "wb-" + secrets.token_urlsafe(24)
+            api_key_generated = True
     # A key saved from the panel wins over an auto-generated LAN key so a
     # change made in the browser survives a restart of the .bat file. An
     # explicit --api-key on the command line still takes precedence.
@@ -33052,7 +33716,7 @@ def _bootstrap_runtime(args):
         try:
             wb_settings.set_panel_password(ACCOUNTS_DIR, args.panel_password)
             log("panel      : password set from --panel-password")
-        except wb_settings.PanelPasswordCryptoError as exc:
+        except (wb_settings.PanelPasswordCryptoError, wb_settings.SettingsCorrupt) as exc:
             log("panel      : failed to set password from --panel-password: %s" % exc)
             raise SystemExit("Cannot start: the requested panel password could not be set.") from exc
     elif wb_settings.panel_password_is_default(ACCOUNTS_DIR):
@@ -33317,6 +33981,10 @@ def _serve_forever(args):
             server.server_close()
         except Exception:
             pass
+
+# The canonical alias is registered early; the helpers can use it only now.
+_GATEWAY_MODULE_READY = True
+
 
 if __name__ == "__main__":
     # pythonw (GUI subsystem) starts with sys.stdout/sys.stderr == None; any

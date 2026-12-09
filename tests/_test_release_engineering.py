@@ -58,6 +58,13 @@ class CoreProbeTests(unittest.TestCase):
         self.assertTrue(self.add(503, expected_status=(200, 503))["ok"])
         self.assertFalse(self.add(500, expected_status=(200, 503))["ok"])
 
+    def test_media_models_permission_filter_is_expected(self):
+        body = {"error": {"message": "当前 API Key 的模型白名单不包含任何该出口的媒体模型"}}
+        status = self.probe._media_models_expected_status(400, body)
+        self.assertEqual(status, (200, 400))
+        self.assertIsNone(self.probe._media_models_expected_status(
+            400, {"error": {"message": "request is invalid"}}))
+
     def test_account_probe_uses_the_live_panel_route(self):
         text = read("scripts", "probe_core_interfaces.py")
         self.assertIn('"/accounts/test"', text)

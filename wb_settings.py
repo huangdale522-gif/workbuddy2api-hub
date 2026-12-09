@@ -17,6 +17,8 @@ import os
 import random
 import re
 import secrets
+import shutil
+import sys
 import threading
 import time
 
@@ -70,6 +72,10 @@ PRICING_VARIANT_INHERIT_KEY = "pricing_variant_inherit"
 # reads as on: an install that predates the setting behaves exactly as it did,
 # and only an explicit false turns the feature off.
 PRICING_ENABLED_KEY = "pricing_enabled"
+CODEARTS_PRICING_ESTIMATE_KEY = "codearts_pricing_estimate"
+STATS_MODEL_ALIASES_KEY = "stats_model_aliases"
+REALM_FALLBACK_CHAIN_KEY = "realm_fallback_chain"
+REALM_FALLBACK_KEY_REALM = "realm_fallback_key_realm"
 # Whether the panel's account section is collapsed. Missing, or anything that is
 # not the boolean true, reads as expanded: a fresh install and a value a hand
 # edit or an older client left behind both keep the default view, and only an
@@ -317,7 +323,7 @@ def _digest(password, salt_hex, rounds=PBKDF2_ROUNDS):
         ) from exc
 
 
-# settings.json 的解析结果按 (path, mtime, size) 缓存：请求热路径上它被读约 10
+# settings.json 的解析结果按 (path, mtime_ns, size, inode) 缓存：请求热路径上它被读约 10
 # 次（prompt_config×2 / api_keys×2 / limits_data×3 / auto_switch_product /
 # upstream_config×2），单次 156~273µs，合计 1.6~2.7ms/请求。所有写入都走 save()
 # 的 os.replace 原子替换，mtime/size 必变，所以面板改动仍然即时生效；save() 里
@@ -325,35 +331,100 @@ def _digest(password, salt_hex, rounds=PBKDF2_ROUNDS):
 # 调用方拿到的是顶层浅拷贝：与原实现「每次重新解析、返回值随便改」的语义一致
 # （现网所有 setter 都只改顶层键再 save()，嵌套值按约定只读），改返回值也不会
 # 弄脏缓存。
+class SettingsCorrupt(RuntimeError):
+    """Raised when an existing settings.json cannot be parsed, refusing silent overwrite or password fallback."""
+    pass
+
+
 _load_cache = {"key": None, "value": {}}
+_load_errors = {}
+
+
+def _stat_key(path):
+    try:
+        info = os.stat(path)
+        return (path, info.st_mtime_ns, info.st_size, info.st_ino)
+    except OSError:
+        return (path, None, None)
+
+
+def settings_load_error(accounts_dir):
+    """Return error details dict if settings.json exists but failed to parse, else None."""
+    load(accounts_dir)
+    path = settings_path(accounts_dir)
+    with _lock:
+        err = _load_errors.get(path)
+        if not err:
+            return None
+        return {
+            "path": err["path"],
+            "error": err["error"],
+            "backup": err["backup"],
+        }
+
+
+def _record_corrupt_load(path, key, err_msg):
+    """Record a broken settings.json state and preserve one .corrupt-* copy per stat key."""
+    prev = _load_errors.get(path)
+    if prev and prev.get("key") == key:
+        return
+    backup = ""
+    if os.path.exists(path):
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        candidate = f"{path}.corrupt-{stamp}"
+        if os.path.exists(candidate):
+            candidate = f"{path}.corrupt-{stamp}-{secrets.token_hex(2)}"
+        try:
+            shutil.copy2(path, candidate)
+            backup = candidate
+        except OSError:
+            backup = ""
+    _load_errors[path] = {
+        "key": key,
+        "path": path,
+        "error": err_msg,
+        "backup": backup,
+    }
+    try:
+        sys.stderr.write(
+            "[wb_settings] ERROR: failed to parse %s (%s); preserved copy at %s\n"
+            % (path, err_msg, backup or "<backup-failed>")
+        )
+    except Exception:
+        pass
 
 
 def load(accounts_dir):
     """Return the persisted settings, or an empty dict on a fresh install.
 
-    Cached on (path, mtime, size); the returned dict is a fresh top-level copy
+    Cached on the file's stat key; the returned dict is a fresh top-level copy
     so callers keep the previous "mutate freely" semantics.
     """
     path = settings_path(accounts_dir)
-    try:
-        info = os.stat(path)
-        key = (path, info.st_mtime, info.st_size)
-    except OSError:
-        key = (path, None, None)
+    key = _stat_key(path)
     with _lock:
         if _load_cache["key"] == key:
             return dict(_load_cache["value"])
     data = {}
+    err_msg = None
+    missing = False
     try:
-        with open(path, encoding="utf-8") as fh:
+        # utf-8-sig handles BOM written by Windows Notepad / editors cleanly.
+        with open(path, encoding="utf-8-sig") as fh:
             parsed = json.load(fh)
         if isinstance(parsed, dict):
             data = parsed
+        else:
+            err_msg = "top-level JSON must be an object, got %s" % type(parsed).__name__
     except FileNotFoundError:
-        pass
-    except Exception:
-        pass
+        missing = True
+    except Exception as exc:
+        err_msg = str(exc) or type(exc).__name__
     with _lock:
+        if missing or err_msg is None:
+            _load_errors.pop(path, None)
+        else:
+            _record_corrupt_load(path, key, err_msg)
         _load_cache.update({"key": key, "value": data})
     return dict(data)
 
@@ -363,6 +434,17 @@ def save(accounts_dir, data):
     with _lock:
         os.makedirs(accounts_dir, exist_ok=True)
         path = settings_path(accounts_dir)
+        if os.path.exists(path):
+            err = settings_load_error(accounts_dir)
+            if err is not None:
+                raise SettingsCorrupt(
+                    "settings.json 解析失败 (%s)，已拒绝覆盖原文件；损坏备份位于 %s"
+                    % (err["error"], err["backup"] or err["path"])
+                )
+            try:
+                shutil.copy2(path, path + ".bak")
+            except OSError:
+                pass
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(data, fh, ensure_ascii=False, indent=2)
@@ -370,6 +452,7 @@ def save(accounts_dir, data):
         # 写完主动失效：不依赖文件系统 mtime 的精度（FAT 只有 2s），保证同尺寸
         # 改写的下一个 load() 一定重新读盘。
         _load_cache["key"] = None
+        _load_errors.pop(path, None)
         return path
 
 
@@ -393,6 +476,8 @@ def deep_merge(base, patch):
 
 def panel_password_is_default(accounts_dir):
     data = load(accounts_dir)
+    if settings_load_error(accounts_dir) is not None:
+        return False
     if not data.get("panel_password_hash"):
         return True
     return data.get("panel_password_default") is True
@@ -402,6 +487,12 @@ def verify_panel_password(accounts_dir, password):
     """True when `password` opens the web panel."""
     password = password or ""
     data = load(accounts_dir)
+    err = settings_load_error(accounts_dir)
+    if err is not None:
+        raise SettingsCorrupt(
+            "settings.json 解析失败 (%s)，已拒绝回退默认密码；损坏备份位于 %s"
+            % (err["error"], err["backup"] or err["path"])
+        )
     stored = data.get("panel_password_hash")
     if not stored:
         return password == DEFAULT_PANEL_PASSWORD
@@ -1692,6 +1783,86 @@ def resolve_unified_model(name, realm, directory):
     return mapping.get(r, name)
 
 
+def resolve_exit_model(name, realm, directory):
+    """按出口解析模型 id，并在名字是**另一个出口的真实 id** 时反查翻译。
+
+    客户端经常把当前出口视图里的模型 id 一直用下去：在 CodeArts 视图里拿到
+    ``deepseek-v4.1-flash-1017``，之后切到国内版（或那把 Key 绑的是国内版）
+    仍然发这个名字，国内版上游不认识带批号的 id，直接 400。统一模型表里
+    已经写明三者等价，所以这里做两件事：
+
+      1. 统一对外名 → 本出口真实 id（``resolve_unified_model``，原语义）；
+      2. 本出口不认、但表里某条映射的另一出口值正是它 → 用本出口那一列。
+
+    都命中不了就原样返回，让上游按自己的规则回答（行为与改动前一致）。
+    返回 ``(model, translated)``。
+    """
+    if not isinstance(name, str) or not name.strip():
+        return name, False
+    current = name.strip()
+    r = str(realm or "").strip().lower()
+    if not r:
+        return name, False
+    resolved = resolve_unified_model(current, r, directory)
+    if resolved and resolved != current:
+        return resolved, True
+    table = effective_unified_models(directory)
+    if not table:
+        return name, False
+    low = current.lower()
+    # 本出口自己就有这个 id：原样直通，不要因为别的行也提到它就改写成别的模型。
+    for _alias, mapping in table.items():
+        if str((mapping or {}).get(r) or "").strip() == current:
+            return name, False
+    # 同一个 id 撞上多条映射时不能「先到先得」：那会按 settings.json 的键顺序
+    # 静默换成一个不同的模型。只有所有命中行给出同一个目标才翻译。
+    targets = set()
+    for _alias, mapping in table.items():
+        mapping = mapping or {}
+        target = str(mapping.get(r) or "").strip()
+        # 精确相等才跳过：仅大小写不同的目标仍是表内规范拼写，应当返回它。
+        if not target or target == current:
+            continue
+        if any(str(value or "").strip().lower() == low
+               for key, value in mapping.items() if key != r):
+            targets.add(target)
+    if len(targets) == 1:
+        return targets.pop(), True
+    # 多条等价映射：不能按 settings.json 的键顺序先到先得（那会静默换模型）。
+    # 交回原样，让调用方按「未翻译」处理。
+    return name, False
+
+
+def reverse_exit_candidates(name, realm, directory):
+    """``name`` 是别的出口的真实 id 时，返回本出口所有可能的等价 id。
+
+    与 :func:`resolve_exit_model` 的区别：那里遇到多条等价映射就拒绝猜测
+    （入口改写没有目录上下文，猜错就是换模型）；这里把所有候选交回调用方，
+    由它用「本出口目录/账号是否真的服务」逐个筛选后再决定。
+    """
+    out = []
+    if not isinstance(name, str) or not name.strip():
+        return out
+    current = name.strip()
+    r = str(realm or "").strip().lower()
+    if not r:
+        return out
+    table = effective_unified_models(directory)
+    if not table:
+        return out
+    low = current.lower()
+    for _alias, mapping in table.items():
+        mapping = mapping or {}
+        target = str(mapping.get(r) or "").strip()
+        if not target or target == current:
+            continue
+        if any(str(value or "").strip().lower() == low
+               for key, value in mapping.items() if key != r):
+            if target not in out:
+                out.append(target)
+    return out
+
+
 def set_claude_aliases_enabled(accounts_dir, enabled):
     enabled = bool(enabled)
     with _lock:
@@ -1901,7 +2072,7 @@ def set_pricing_variant_inherit(accounts_dir, enabled):
     return enabled
 
 
-def pricing_enabled(accounts_dir):
+def pricing_enabled(accounts_dir, *, settings=None):
     """Master switch for the OpenRouter price estimation, on unless turned off.
 
     Off disables the feature end to end: no price fetch, no policy table, no
@@ -1909,7 +2080,8 @@ def pricing_enabled(accounts_dir):
     reads back as on, which is the behaviour every install ships with - the
     switch only exists to let an operator turn the whole thing off.
     """
-    value = load(accounts_dir).get(PRICING_ENABLED_KEY)
+    data = load(accounts_dir) if settings is None else settings
+    value = data.get(PRICING_ENABLED_KEY)
     return True if value is None else value is True
 
 
@@ -1921,6 +2093,92 @@ def set_pricing_enabled(accounts_dir, enabled):
         data[PRICING_ENABLED_KEY] = enabled
         save(accounts_dir, data)
     return enabled
+
+
+def codearts_pricing_estimate_enabled(accounts_dir, *, settings=None):
+    """CodeArts 行是否按同名策略估价（默认关闭；没有策略不估）。"""
+    data = load(accounts_dir) if settings is None else settings
+    return data.get(CODEARTS_PRICING_ESTIMATE_KEY) is True
+
+
+def set_codearts_pricing_estimate_enabled(accounts_dir, enabled):
+    """Persist the CodeArts estimate switch. Returns the stored boolean."""
+    enabled = bool(enabled)
+    with _lock:
+        data = load(accounts_dir)
+        data[CODEARTS_PRICING_ESTIMATE_KEY] = enabled
+        save(accounts_dir, data)
+    return enabled
+
+
+def stats_model_aliases(accounts_dir, *, settings=None):
+    """统计层模型别名表（默认空表 = 不归并）。"""
+    import wb_stats_alias
+    data = load(accounts_dir) if settings is None else settings
+    return wb_stats_alias.normalize_aliases(data.get(STATS_MODEL_ALIASES_KEY))
+
+
+def set_stats_model_aliases(accounts_dir, raw):
+    """保存统计层别名表；坏条目被忽略，返回值是归一化后的表。"""
+    import wb_stats_alias
+    cleaned = wb_stats_alias.normalize_aliases(raw)
+    with _lock:
+        data = load(accounts_dir)
+        data[STATS_MODEL_ALIASES_KEY] = cleaned
+        save(accounts_dir, data)
+    return cleaned
+
+
+def realm_fallback_key_is_preference(accounts_dir):
+    """Key 绑定的出口在回退时算「偏好」还是「硬指定」（默认 pin = 硬指定）。"""
+    value = load(accounts_dir).get(REALM_FALLBACK_KEY_REALM)
+    return str(value or "").strip().lower() in ("preference", "prefer", "1", "true")
+
+
+def set_realm_fallback_key_realm(accounts_dir, raw):
+    """保存 Key 出口绑定语义：``pin``（硬指定）或 ``preference``（可互备）。"""
+    value = str(raw or "").strip().lower()
+    if value not in ("pin", "preference"):
+        raise ValueError("realm_fallback_key_realm must be pin or preference")
+    with _lock:
+        data = load(accounts_dir)
+        data[REALM_FALLBACK_KEY_REALM] = value
+        save(accounts_dir, data)
+    return value
+
+
+def realm_fallback_chain(accounts_dir):
+    """出口回退链，如 ``"cn>codearts,codearts>cn"``；空串 = 关闭（默认）。"""
+    raw = load(accounts_dir).get(REALM_FALLBACK_CHAIN_KEY)
+    return raw if isinstance(raw, str) else ""
+
+
+def set_realm_fallback_chain(accounts_dir, raw):
+    """保存出口回退链（格式见 wb_realm_fallback.parse_chain）。"""
+    import wb_realm_fallback
+    if raw is None:
+        raw = ""
+    if not isinstance(raw, str):
+        raise ValueError("realm_fallback_chain must be a string")
+    text = raw.strip()
+    if len(text) > wb_realm_fallback.MAX_CHAIN_LEN:
+        raise ValueError("realm_fallback_chain is too long")
+    # 保存必须逐段严格：只要一段非法就整条拒绝，避免“界面显示成功、
+    # 实际只有部分链生效”。运行时 parse_chain 仍可宽容读取旧手改配置。
+    for part in (text.replace("，", ",").split(",") if text else []):
+        part = part.strip()
+        if not part or len(wb_realm_fallback.parse_chain(part)) != 1:
+            raise ValueError("realm_fallback_chain has an invalid segment: %s" % part)
+        if not wb_realm_fallback.parse_chain(part).get(part.split(">", 1)[0].strip().lower()):
+            raise ValueError("realm_fallback_chain has an invalid segment: %s" % part)
+    if text and not wb_realm_fallback.parse_chain(text):
+        raise ValueError("realm_fallback_chain has no valid realm>realm entry")
+    with _lock:
+        data = load(accounts_dir)
+        data[REALM_FALLBACK_CHAIN_KEY] = text
+        save(accounts_dir, data)
+    wb_realm_fallback.reset_cache()
+    return text
 
 
 def ui_language(accounts_dir):
@@ -3536,6 +3794,29 @@ def set_local_web_tools(accounts_dir, enabled):
     return enabled
 
 
+IMAGE_FORMAT_POLICY_KEY = "image_format_policy"
+IMAGE_FORMAT_POLICIES = ("off", "png", "jpeg", "auto")
+
+
+def image_format_policy(accounts_dir):
+    """Vision image conversion policy: off / png / jpeg / auto (default auto)."""
+    raw = str(load(accounts_dir).get(IMAGE_FORMAT_POLICY_KEY) or "").strip().lower()
+    return raw if raw in IMAGE_FORMAT_POLICIES else "auto"
+
+
+def set_image_format_policy(accounts_dir, value):
+    """Persist the image format policy. Returns the stored value."""
+    text = str(value or "").strip().lower()
+    if text not in IMAGE_FORMAT_POLICIES:
+        raise ValueError("image_format_policy must be one of %s"
+                         % "/".join(IMAGE_FORMAT_POLICIES))
+    with _lock:
+        data = load(accounts_dir)
+        data[IMAGE_FORMAT_POLICY_KEY] = text
+        save(accounts_dir, data)
+    return text
+
+
 WEB_GATEWAY_KEY = "web_gateway"
 
 
@@ -4212,3 +4493,13 @@ class PanelSessions(object):
     def revoke_all(self):
         with self._lock:
             self._tokens.clear()
+
+    def revoke_others(self, keep_token=None):
+        """Revoke every session except `keep_token` (if still valid)."""
+        with self._lock:
+            if keep_token and keep_token in self._tokens:
+                expiry = self._tokens[keep_token]
+                self._tokens.clear()
+                self._tokens[keep_token] = expiry
+            else:
+                self._tokens.clear()
