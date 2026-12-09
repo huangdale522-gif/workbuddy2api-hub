@@ -1,3 +1,120 @@
+## v2.4.5
+
+- **社区续维护同步**：同步上游 `niyouqianma/workbuddy2api-hub` 的 `v2.4.5` / `03ba38a`；本分支继续保留 `huangdale522-gif/workbuddy2api-hub` 的更新源、GHCR 镜像地址、发布门禁、回滚门禁、接口探测脚本与 `subbridge-data` 持久化配置。
+
+- **跨出口模型翻译、回退门禁、统计缓存与网关识别修复（[PR #83](https://github.com/niyouqianma/workbuddy2api-hub/pull/83)，感谢 [@DWDN](https://github.com/DWDN)）**：
+  - 新增 `wb_settings.resolve_exit_model()` 与 [`wb_realm_fallback.py`](../wb_realm_fallback.py) 内存目录门禁（不于请求线程联网）：CodeArts 带 `-1017` 等后缀的模型 id 回退/切出口时通过「互备模型表」准确翻译，无明确映射的同名模型先验证目标出口目录。透传 API Key `allowed_accounts` 至每条开流分支；显式 `realm_fallback_chain` 与旧 `intl→cn` 隔离去重。
+  - [`wb_proxy.py`](../wb_proxy.py) 保持上游 400/422 返回 HTTP 4xx 并附带原文、池空仍返 503，其余异常返 502；统一 `_stats_settings()` 快照签名，修改 `stats_model_aliases` 或 `codearts_pricing_estimate` 后无需重启即可刷新聚合与 ETag（[`tests/_test_exit_model_translation.py`](../tests/_test_exit_model_translation.py)）。
+  - 新增 [`wb_gateway_runtime.py`](../wb_gateway_runtime.py) 与 `_GATEWAY_MODULE_READY` 标记统一运行时网关识别；[`dashboard.html`](../dashboard.html) 设置页新增「互备模型表」「跨出口回退与互备」「请求统计归并与 CodeArts 估价」配置入口，用量页新增显式出口筛选（[`tests/_test_exit_settings_ui.js`](../tests/_test_exit_settings_ui.js)）。
+- **视觉接口图片格式兼容转换（[PR #84](https://github.com/niyouqianma/workbuddy2api-hub/pull/84)，感谢 [@Charlesmingquan](https://github.com/Charlesmingquan)，`image_format_policy` 默认 `auto`）**：
+  - 新增 [`wb_image_format.py`](../wb_image_format.py)：基于 MIME + 文件魔数将 TIFF / SVG / AVIF / HEIC / HEIF / BMP / JP2 / ICO / TGA 转为 PNG / JPEG（BMP 纯 Python 转换，其余调用 ImageMagick/ffmpeg，含 32MB / 40MP / 超时防炸弹上限），失败返回 `415`；覆盖国际版、国内版（JSON / multipart）与 CodeArts 三出口，[`dashboard.html`](../dashboard.html) 媒体页新增「图片兼容」设置面板（[`tests/_test_image_format.py`](../tests/_test_image_format.py)、[`tests/_test_codearts_bmp_image.py`](../tests/_test_codearts_bmp_image.py)）。
+  - 合入时将 [`wb_codearts.py`](../wb_codearts.py) `_normalize_bmp_images()` 接入 `wb_gateway_runtime.resolve_accounts_dir()`，使未设置 `ACCOUNTS_DIR` 环境变量时也能读取配置策略。
+- **CodeArts 上游 5xx 如实透传 + 一次退避重试（[PR #85](https://github.com/niyouqianma/workbuddy2api-hub/pull/85)，感谢 [@Charlesmingquan](https://github.com/Charlesmingquan)）**：
+  - 新增 `wb_codearts.CodeArtsServerError`，`open_chat()` 对上游 5xx（如 504 Backend timeout）仅做 1 次退避重试且不打账号冷却；[`wb_proxy.py`](../wb_proxy.py) `upstream_failure_response()` 与 PR #83 集成同时保留 4xx 透传与 5xx 原样透传并记录 `account_uid`（[`tests/_test_codearts_5xx_status.py`](../tests/_test_codearts_5xx_status.py)）。
+- **余额保护冷却豁免 `0.00x` 免费模型（[PR #86](https://github.com/niyouqianma/workbuddy2api-hub/pull/86)，感谢 [@Gaykerwan](https://github.com/Gaykerwan)）**：
+  - 账号触发 `429 / code: 14018` 或 `402` 进入 `balance_until` 余额保护停泊至 04:00 后，[`wb_accounts.py`](../wb_accounts.py) 与 [`wb_proxy.py`](../wb_proxy.py) 允许 `0.00x` 免费模型继续接单；若伪免费模型在 0 积分号仍返回 `14018`，则仅对该模型冷却至 04:00（[`tests/_test_free_model_reserve.py`](../tests/_test_free_model_reserve.py)）。
+- **CodeArts 上下文窗口与 9.5 MiB 图片总量双重护栏（[PR #87](https://github.com/niyouqianma/workbuddy2api-hub/pull/87)，感谢 [@baimocn](https://github.com/baimocn)）**：
+  - [`wb_codearts.py`](../wb_codearts.py) 新增 `_fit_context_window()`（含冷启动兜底 `_CONTEXT_FALLBACKS` 与按需压缩输出预留）与 `_check_image_budget()`（单请求 base64 图片总量超 9.5 MiB 提前返回明确 400 提示），提前拦住含糊的上游 400（[`tests/_test_codearts_context_window.py`](../tests/_test_codearts_context_window.py)）。
+- **CodeArts 流中 `param is invalid` 改为可重试 `429`（[PR #88](https://github.com/niyouqianma/workbuddy2api-hub/pull/88)，感谢 [@baimocn](https://github.com/baimocn)）**：
+  - [`wb_codearts.py`](../wb_codearts.py) `_raise_embedded(..., in_stream=True)` 在流启动后收到上游拒绝时抛出 `HTTP 429 UPSTREAM_STREAM_REJECTED`（触发退避重试 + 软冷却），首包仍保持 `400`（[`tests/_test_codearts_stream_rejection.py`](../tests/_test_codearts_stream_rejection.py)）。
+- **外部启动封装 `__main__` 别名守卫（[#82](https://github.com/niyouqianma/workbuddy2api-hub/issues/82)）**：
+  - [`wb_proxy.py`](../wb_proxy.py) 顶部注册 `sys.modules["wb_proxy"]` 时补充 `getattr(_main_mod, "__dict__", None) is globals()` 守卫，防止外部普通 `dict` `exec` 启动封装将 `wb_proxy` 别名错指到启动器模块。
+- **全量测试**：**365 个套件：277 个 Python + 88 个 JS，365 passed, 0 failed, 0 skipped**。
+
+## v2.4.4
+
+- **修复 `python -m wb_proxy` / `python wb_proxy.py` 启动下所有对话接口报 `503 no usable account` 的严重回归（[#79](https://github.com/niyouqianma/workbuddy2api-hub/issues/79)，感谢 [@xiaobai-Lethe](https://github.com/xiaobai-Lethe)、[@dw2286](https://github.com/dw2286)、[@Eswink](https://github.com/Eswink)）**：
+  - [`wb_proxy.py`](../wb_proxy.py) 在 `__name__ == "__main__"` 时立即执行 `sys.modules.setdefault("wb_proxy", sys.modules[__name__])`，避免 `python -m wb_proxy`（Docker 默认入口）或 `python wb_proxy.py`（脚本/便携版启动）触发辅助模块二次导入空副本（`POOL = None`）。
+  - [`wb_realm_fallback.py`](../wb_realm_fallback.py) 与 [`wb_stats_alias.py`](../wb_stats_alias.py) 新增 `_existing_proxy()` 优先识别 `sys.modules["__main__"]`，防止 `_proxy()`、`log()` 与 `_accounts_dir()` 回退到未初始化模块。
+  - 新增离线回归测试 [`tests/_test_main_module_identity.py`](../tests/_test_main_module_identity.py)（真实子进程验证 `python -m wb_proxy --help` 与 `python wb_proxy.py --help` 以及无 `wb_proxy` 别名时的回落行为）。
+- **全量测试**：**358 个套件：271 个 Python + 87 个 JS，358 passed, 0 failed, 0 skipped**。
+
+## v2.4.3
+
+- **识别带引号的 TOML 表头（[PR #75](https://github.com/niyouqianma/workbuddy2api-hub/pull/75)，感谢 [@answer6141](https://github.com/answer6141)）**：
+  - [`wb_agents.py`](../wb_agents.py) 放宽 `_TOML_TABLE_RE`，支持 `[projects."C:\\..."]` 等含引号/点号/反斜杠的表头，防止顶层 `model_provider` / `model` 被误插入表体（[`tests/_test_agents.py`](../tests/_test_agents.py)）。
+- **CodeArts 随机 `state` 回调通过 PKCE 兑换恢复会话（[PR #76](https://github.com/niyouqianma/workbuddy2api-hub/pull/76)，感谢 [@answer6141](https://github.com/answer6141)）**：
+  - [`wb_codearts.py`](../wb_codearts.py) 适配华为云随机 72 位 hex `state` 回调：当精确匹配失败且回调携带 `code` 时，由 `_exchange_any_pending()` 按时间倒序用最多 4 个 pending 会话各自的 PKCE `code_verifier` 与 DPoP 私钥尝试兑换（失败不写错误状态、保留 `secret`-only 首次回调与无标识直接拒绝，[`tests/_test_codearts_oauth_state.py`](../tests/_test_codearts_oauth_state.py)）。
+- **上游模型目录补全与生成型模型过滤（[PR #77](https://github.com/niyouqianma/workbuddy2api-hub/pull/77)，感谢 [@answer6141](https://github.com/answer6141)）**：
+  - [`wb_proxy.py`](../wb_proxy.py) `parse_remote_catalog()` 补全上游模型表中有但选择器列表省略的模型 id，`merge_catalog()` 放开无倍率对话模型（面板倍率为 `-`），`curate_remote_catalog()` 按 `MEDIA_TAGS` 过滤图/视频/语音模型并增补 `quick-answer` / `wb-lite` / `default-*` 非对话别名（[`tests/_test_remote_catalog.py`](../tests/_test_remote_catalog.py)）。
+- **新增英文版 `README_EN.md`（[PR #78](https://github.com/niyouqianma/workbuddy2api-hub/pull/78)，感谢 [@lacioris](https://github.com/lacioris)）**：
+  - 新增完整英文文档 [`README_EN.md`](../README_EN.md)，并在 [`README.md`](../README.md) 顶部加入中英语言切换链接。
+- **CodeArts 行按同名模型估算价格（[PR #70](https://github.com/niyouqianma/workbuddy2api-hub/pull/70)，感谢 [@DWDN](https://github.com/DWDN)，默认关闭）**：
+  - [`wb_settings.py`](../wb_settings.py) 新增 `codearts_pricing_estimate` 开关（默认 `false`），[`wb_pricing.py`](../wb_pricing.py) 的 `codearts:unpriced` 分支在开启时剥离 `-1017` / `-9999` 后缀按同名模型查策略表估价（[`tests/_test_codearts_pricing_estimate.py`](../tests/_test_codearts_pricing_estimate.py)）。
+- **统计层模型别名归并（[PR #71](https://github.com/niyouqianma/workbuddy2api-hub/pull/71)，感谢 [@DWDN](https://github.com/DWDN)，默认关闭）**：
+  - 新增 [`wb_stats_alias.py`](../wb_stats_alias.py) 与 `wb_settings.stats_model_aliases`（`{别名: 主 id}`，默认空表），在 [`wb_proxy.py`](../wb_proxy.py) 四个统计折叠点归并模型名称（保持 `recent_usage()` 原 id），并补充 `wb_proxy.ACCOUNTS_DIR` 默认目录回退（[`tests/_test_stats_model_aliases.py`](../tests/_test_stats_model_aliases.py)）。
+- **出口间限流回退链（[PR #73](https://github.com/niyouqianma/workbuddy2api-hub/pull/73)，感谢 [@DWDN](https://github.com/DWDN)，默认关闭）**：
+  - 新增 [`wb_realm_fallback.py`](../wb_realm_fallback.py) 与 `realm_fallback_chain` / `realm_fallback_key_realm` 设置接入 [`wb_proxy.py`](../wb_proxy.py) 开流路径；合入同时修正 `allow_fallback(explicit_realm)` 传参反转与 `wb_proxy.ACCOUNTS_DIR` 配置目录回退（[`tests/_test_realm_fallback_chain.py`](../tests/_test_realm_fallback_chain.py)）。
+- **用量页统计范围跟随顶栏出口（[PR #74](https://github.com/niyouqianma/workbuddy2api-hub/pull/74)，感谢 [@DWDN](https://github.com/DWDN)）**：
+  - [`wb_proxy.py`](../wb_proxy.py) 的 `/usage/board` 新增 `realm` 参数与按 `(区间, realm)` 分区缓存，[`dashboard.html`](../dashboard.html) 顶栏在用量页新增「全部」选项；合入同时修复 `_board_series()` / `_board_heat()` `"all"` → `None` 缓存命中键及 `_preview_usage_today()` 单出口过滤（[`tests/_test_usage_board_realm.py`](../tests/_test_usage_board_realm.py)、[`tests/_test_usage_realm_scope.js`](../tests/_test_usage_realm_scope.js)）。
+- **全量测试**：**357 个套件：270 个 Python + 87 个 JS，357 passed, 0 failed, 0 skipped**。
+
+## v2.4.2
+
+- **流式尾部 usage 帧兼容严格客户端（[PR #69](https://github.com/niyouqianma/workbuddy2api-hub/pull/69)，感谢 [@baimocn](https://github.com/baimocn)）**：
+  - [`wb_proxy.py`](../wb_proxy.py) 的 `chat_usage_chunk()` 与 [`wb_codearts.py`](../wb_codearts.py) 的 `CodeArtsChatStream.__iter__()` 将流式结束前的 usage 帧由 `choices: []` 改为空 delta `choices: [{"index": 0, "delta": {}, "finish_reason": null}]`，并在流转期间丢弃上游空 `choices` 纯 usage 壳帧（保留非空错误帧），兼容 Google Antigravity 等要求每帧包含 `choices` 的严格客户端（[`tests/_test_chat_stream_usage_frame.py`](../tests/_test_chat_stream_usage_frame.py)、[`tests/_test_usage_chunk_choices.py`](../tests/_test_usage_chunk_choices.py)）。
+- **支持单账号保留积分覆盖 `reserveCreditsOverride`（[#68](https://github.com/niyouqianma/workbuddy2api-hub/issues/68)，感谢 [@Yuyang-0423](https://github.com/Yuyang-0423)）**：
+  - [`wb_accounts.py`](../wb_accounts.py) 为账号新增可选字段 `reserveCreditsOverride`（`null`/留空 = 继承全局/分版本 `limits.reserve_credits`；`0` = 不保留、允许耗尽至 0；正整数 = 自定义留底值），`AccountPool.apply_reserve_credits()` 优先采用单账号覆盖，`to_dict()`、`public()`、`normalise_import_row()` 及重登保值逻辑均完整保留该字段；新增 `AccountPool.set_reserve_credits_override()` 落盘并立即重算生效。
+  - [`wb_proxy.py`](../wb_proxy.py) 的 `/accounts/set` 支持 `reserveCreditsOverride` 参数校验与修改，并同步更新 `nothing to update` 400 提示。
+  - [`dashboard.html`](../dashboard.html) 账号表格在「权重」旁新增「保留积分」输入列（桌面 `colgroup` / 宽屏比例、移动端卡片布局、分组行与续行 `colspan="12"`、表头排序 `SORT_COL_KINDS.accounts` 与三语词典同步更新），新增 [`tests/_test_account_reserve_override.py`](../tests/_test_account_reserve_override.py) 与 [`tests/_test_account_reserve_override_ui.js`](../tests/_test_account_reserve_override_ui.js)。
+- **全量测试**：**352 个套件：266 个 Python + 86 个 JS，352 passed, 0 failed, 0 skipped**。
+
+## v2.4.1
+
+- **国际版桌面端出站身份升级至 `5.11.7 / 2.176.0` 并携带 `X-Client-*` 三头**：
+  - [`wb_identity.py`](../wb_identity.py) 将 `DESKTOP_VERSION_INTL` 升至 `5.11.7`、`desktop_cli` 默认值升至 `2.176.0`（UA：`WorkBuddy/5.11.7 workbuddy-ai/5.11.7 CLI/2.176.0`），并新增 `desktop_client_headers(realm)` 为国际/国内桌面端出站（含 [`wb_accounts.py`](../wb_accounts.py) 计费路径与 [`wb_proxy.py`](../wb_proxy.py) `remote_config_headers()`）统一补充 `X-Client-Version`、`X-Client-Platform` 与 `X-Client-Product`（国内 `WorkBuddy`、国际 `workbuddy-ai`）。
+  - 同步更新 [`tests/_test_identity_versions.py`](../tests/_test_identity_versions.py)、[`tests/_test_product_persistence.py`](../tests/_test_product_persistence.py)、[`tests/_test_vscode_identity.py`](../tests/_test_vscode_identity.py) 与 [`tests/_test_restricted_403.py`](../tests/_test_restricted_403.py)。
+- **品牌词清洗作用域收窄至身份提示词**：
+  - [`wb_proxy.py`](../wb_proxy.py) 的 `has_fingerprint()`、`sanitize_text()`、`sanitize_message_text()`、`sanitize_content()` 新增 `brand` 控制位；`sanitize_messages()` 仅在 `system` / `developer` 角色开启全局品牌词缩减，并在 `SANITIZE_DSH_GUI_RE` 内完成 GUI 句内缩减，确保 `assistant` 历史 GUI 指纹仍受拦截保护的同时保留正常 `assistant` / `user` / `tool` 正文与 `sanitize_tools()` 工具描述中的 `"DeepSeek Harness"` 原文（[`tests/_test_sanitize_fingerprint.py`](../tests/_test_sanitize_fingerprint.py)）。
+- **全池在途并发占满统一返回 HTTP `429 pool_busy` + `Retry-After`**：
+  - [`wb_proxy.py`](../wb_proxy.py) `RateLimited` 新增 `error_code`（默认保持 `429`）；`open_upstream()` 全池账号并发占满（含固定账号等待超时）以及 `_chat_slots.acquire()` 超时均返回 HTTP `429`（`Retry-After: 5`、`error.code == "pool_busy"`、`error.type == "rate_limit_error"`），同步更新 `gateway_hint()` 与 [`tests/_test_account_concurrency.py`](../tests/_test_account_concurrency.py)，避免客户端将并发忙误当服务端 503 故障高频重试。
+- **新增 MCP 只读预检工具（[#67](https://github.com/niyouqianma/workbuddy2api-hub/issues/67)）**：
+  - [`wb_proxy.py`](../wb_proxy.py) 在现有 `POST /mcp` 新增 `get_credit_balance({realm?})`（复用 `credit_balance_summary()` 本地快照，无数据时保持 `balance: null`）与 `get_model_remaining({model?, realm?})`（复用 `remaining_usage()` 24h 滚动估算，支持 `model` 小写子串模糊匹配与 `cn`/`intl`/`codearts`/`all` 筛选），严格遵守 API Key 出口绑定、`_key_allowed_accounts()` 账号白名单与 `_redact_account_names()` 脱敏，零上游请求、不计费。
+  - 更新 `MCP_INSTRUCTIONS`、[`dashboard.html`](../dashboard.html) 的 `MCP_TOOLS_DOC`（8 个工具）、[`README.md`](../README.md) 与 [`tests/_test_dashboard_extensions.js`](../tests/_test_dashboard_extensions.js)，新增 [`tests/_test_mcp_preflight.py`](../tests/_test_mcp_preflight.py)。
+- **全量测试**：**349 个套件：264 个 Python + 85 个 JS，349 passed, 0 failed, 0 skipped**。
+
+## v2.4.0
+
+- **新增 CodeArts 账号积分明细弹窗（[PR #66](https://github.com/niyouqianma/workbuddy2api-hub/pull/66)，感谢 [@Charlesmingquan](https://github.com/Charlesmingquan)）**：
+  - [`wb_codearts.py`](../wb_codearts.py) 与 [`wb_proxy.py`](../wb_proxy.py) 新增只读端点 `POST /codearts/accounts/credits`，聚合并展示 `snap-manager/v1/statistics/plugin`（套餐名、状态、有效期 `start_date`/`end_date`、规格与四类积分构成：合计/基础套餐/按需/赠送）与 `/v1/ops/delivery?channel=IDE`（活动积分及到期时间），附 [`tests/_test_codearts_credit_detail.py`](../tests/_test_codearts_credit_detail.py)。
+  - [`dashboard.html`](../dashboard.html) 「CodeArts 账号」新增「明细积分」按钮与弹窗（按 `seq` 序号丢弃快速切换导致的过期响应），并在后端统一校验空 `uid` 返回 HTTP 400。
+- **修复 CodeArts 请求列表记录真实推理强度（[PR #65](https://github.com/niyouqianma/workbuddy2api-hub/pull/65)，感谢 [@Charlesmingquan](https://github.com/Charlesmingquan)）**：
+  - [`wb_proxy.py`](../wb_proxy.py) `_open_codearts_chat()` 改为返回 4 元组 `(stream, account, model, effort)`，取 `wb_codearts.build_chat_body()` 归一化后的 `reasoning_effort`；统一 `/v1/chat/completions`、`/v1/responses` 与 Anthropic `/v1/messages` 三条 CodeArts 分支透传真实 `effort`，修复此前 `/v1/responses` 与 `/v1/messages` 将 `model` 误当成 `effort`、`/v1/chat/completions` 未传 `effort` 的问题；新增 [`tests/_test_codearts_reasoning_effort.py`](../tests/_test_codearts_reasoning_effort.py)。
+- **全量测试**：**348 个套件：263 个 Python + 85 个 JS，348 passed, 0 failed, 0 skipped**。
+
+## v2.3.10
+
+- **新增远程模型目录自动拉取开关（[PR #61](https://github.com/niyouqianma/workbuddy2api-hub/pull/61) / [#60](https://github.com/niyouqianma/workbuddy2api-hub/issues/60)，感谢 [@Ethan-ai889](https://github.com/Ethan-ai889)）**：
+  - [`wb_proxy.py`](../wb_proxy.py) 新增 `WB_PROXY_CATALOG_REMOTE` 环境变量（`0/false/no/off` 关闭启动预热、请求触发、每日兜底与 `/v1/models` 回退的自动上游 `/v3/config` 请求；面板手动刷新不受影响），关闭时自动回放最近一次存档的 `catalog/product-config-<realm>.json`（`source == "archive"`）。
+  - 补全 `read_archived_remote_catalog()` / `read_cached_remote_catalog()` 对 `_intl_live_model_ids` 与 `_catalog_raw` 的水合，避免关闭远程拉取重启后国际版免费原版模型（如 `deepseek-v4.1-flash`）退回 `-sg` 付费别名；新增 [`tests/_test_catalog_remote_switch.py`](../tests/_test_catalog_remote_switch.py)。
+- **修复 `settings.json` 损坏或 UTF-8 BOM 导致回退 `admin` 默认密码与整文件被覆盖（[#62](https://github.com/niyouqianma/workbuddy2api-hub/issues/62)）**：
+  - [`wb_settings.py`](../wb_settings.py) 改用 `utf-8-sig` 读取（兼容 Windows 记事本带 BOM 保存的 JSON），解析失败或顶层非对象时不再静默当成空配置：对同一文件状态仅保留一份 `.corrupt-<时间戳>` 备份，记录 `settings_load_error()`，`panel_password_is_default()` 返回 `False`，`verify_panel_password()` 拒绝回退默认密码 `admin`，且所有写入路径（`save` / `ensure_launcher_key` / 各 setter）统一抛出 `SettingsCorrupt` 拒绝覆盖原文件；正常覆盖写入前保留滚动备份 `.bak`。
+  - [`wb_proxy.py`](../wb_proxy.py) 在启动、`ensure_launcher_key()`、`/panel/status`、`/health`、`runtime_settings_view()`、`/panel/login`、`/panel/password` 及 `/settings/save` 等写入口接入 `SettingsCorrupt` 防护与 `settings_parse_error` 状态暴露；新增 [`tests/_test_settings_corrupt.py`](../tests/_test_settings_corrupt.py)。
+- **修复 TLS 桥 `CONNECT` 超时误杀健康 Go/uTLS 桥接进程（[#63](https://github.com/niyouqianma/workbuddy2api-hub/issues/63)）**：
+  - [`wb_upstream_pool.py`](../wb_upstream_pool.py) 的 `_connect_via_tls_bridge()` 在 `sock.sendall` / `sock.recv(1)` 阶段优先捕获 `socket.timeout`，抛出 `TlsBridgeConnectError("bridge_connect_timeout", False)`，在 `auto` 模式下仅对当前超时请求回退 Python、不再误标 `bridge_unavailable=True` 永久禁用健康的本地桥；新增 [`tests/_test_bridge_connect_timeout.py`](../tests/_test_bridge_connect_timeout.py)。
+- **修复额度扫描 401 未标失效与日志 SQLite 异常退出状态残留（[#64](https://github.com/niyouqianma/workbuddy2api-hub/issues/64)）**：
+  - [`wb_quota_scan.py`](../wb_quota_scan.py) 在探测返回 HTTP 401 / Unauthorized 时置位 `account.auth_failed_401 = True`（排除 429 与网络超时/重置），让调度器保活在 JWT 未到过期窗口前即可主动尝试刷新或标失效；新增 [`tests/_test_quota_scan_401.py`](../tests/_test_quota_scan_401.py)。
+  - [`wb_logstore.py`](../wb_logstore.py) 为异步队列增加有界上限 `_QUEUE_MAX = 8192` 与非阻塞入队，修复工作线程异常退出时未重置 `_enabled` / `_thread`、未唤醒等待查询线程以及 `configure()` 持锁 `join` 潜在死锁；新增 [`tests/_test_logstore_resilience.py`](../tests/_test_logstore_resilience.py)。
+- **全量测试**：**346 个套件：261 个 Python + 85 个 JS，346 passed, 0 failed, 0 skipped**。
+
+## v2.3.9
+
+- **修复面板修改密码触发 401 踢出登录的竞态与错误提示吞没问题**：
+  - [`wb_settings.py`](../wb_settings.py) 的 `PanelSessions` 新增 `revoke_others(keep_token)`，[`wb_proxy.py`](../wb_proxy.py) 的 `POST /panel/password` 改密为非默认密码时只吊销其他浏览器会话、保留当前标签页会话，消除 5 秒定时轮询带着旧 token 在飞晚到触发 401 踢下线的竞态（此前仅改成 `admin` 时未吊销旧 token 才不触发）。
+  - [`dashboard.html`](../dashboard.html) 的 `postJSON()` 新增 `keepSessionOn401` 选项，`savePanelPassword()` 与 `saveIdentityVersions()` 遇到「当前密码不正确」等业务校验 401 时留在当前页弹出明确错误提示，不再被通用 401 拦截器清会话踢出；`getJSON()` 与 `postJSON()` 同时校验 `sentToken === PANEL_TOKEN`，避免过期旧 token 的延迟响应误杀新会话。
+- **修复纯文本入口编辑 API Key 误退出登录**：`loadKeyExtraModelCatalog()` 改用普通 `fetch`，`/v1/media/models` 在纯文本号池入口返回 `403 pool_boundary` 时静默降级，不再触发 `panelSessionLost()`。
+- **回归测试**：扩展 [`tests/_test_panel_password.py`](../tests/_test_panel_password.py) 并新增 [`tests/_test_panel_password_ui.js`](../tests/_test_panel_password_ui.js)；全量测试 **341 个套件：256 个 Python + 85 个 JS，341 passed, 0 failed, 0 skipped**。
+
+## v2.3.8
+
+- **新增 WorkBuddy 云端 `agentic_search` 搜索后端（[PR #59](https://github.com/niyouqianma/workbuddy2api-hub/pull/59) / [#58](https://github.com/niyouqianma/workbuddy2api-hub/issues/58)，感谢 [@Swcmb](https://github.com/Swcmb)）**：
+  - `wb_webgateway` 新增 [`wb_webgateway/providers/agentic.py`](../wb_webgateway/providers/agentic.py) provider，对接 `/agenttool/v1/agentic_search` SSE 多步深度检索并将带引用的综述与来源映射为 `ir.result_item`（综述正文仅挂首条，避免按来源条数复制翻倍）；SSE 帧切分、`<selected-refs>` 清洗、来源提取与截断移植自 DSH-Workbuddy-WebSearch（MIT 许可保留署名）。
+  - 支持显式 `realm` 绑定与 Key 账号白名单透传，按 registry 规则换号与冷却；`TIMEOUT_BOUNDS` 补齐 `agentic` 缺省/上限（120s / 300s），默认关闭，面板「搜索后端」新增「云端深度检索」开关（三语文案与 `release/portable.txt` 同步），附 [`tests/_test_agentic_provider.py`](../tests/_test_agentic_provider.py)（30 项）。
+- **修复 API Key「模型准入」无法勾选媒体与嵌入模型**：
+  - [`dashboard.html`](../dashboard.html) 新增 `loadKeyExtraModelCatalog()`，按绑定出口拉取 `/v1/media/models`（生图 / 生视频）并纳入嵌入模型 `bge-m3`；媒体接口不可用或纯文本入口下静默降级不阻塞对话模型加载。
+  - 模型准入选择器按「对话模型 / 媒体与嵌入模型」分组展示并区分徽章（`生图` / `生视频` / `嵌入`），新增「全选对话 / 全选媒体」快捷按钮防止限聊 Key 误放昂贵视频模型，并自动保留已保存但离线未返回的模型 ID 防编辑误删；三语词典同步并新增 [`tests/_test_key_media_models_ui.js`](../tests/_test_key_media_models_ui.js)。
+- **全量测试**：**340 个套件：256 个 Python + 84 个 JS，340 passed, 0 failed, 0 skipped**。
+
 ## v2.3.7
 
 - **社区续维护同步**：同步上游 `niyouqianma/workbuddy2api-hub` 的 `v2.3.7` / `e459179`；本分支继续保留 `huangdale522-gif/workbuddy2api-hub` 的更新源、GHCR 镜像地址、发布门禁、接口探测脚本与 `subbridge-data` 持久化配置。
